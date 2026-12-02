@@ -38,10 +38,9 @@ table Index {
   unique: bool = false;         // BTree only: every key has exactly one feature
   offset: ulong;                // Blob start, relative to the blob section
   length: ulong;                // Blob length
-  root_offset: ulong;           // Root page start, relative to the blob
-  root_length: ulong;           // Root page length
-  height: ubyte;                // Page levels, 1 = root is a leaf, 0 = empty
-  key_count: ulong;             // Number of distinct keys
+  root_offset: ulong;           // Root page position in bytes from the blob start
+  root_length: ulong;           // Root page size in bytes
+  height: ubyte;                // Number of page levels from root to leaf
 }
 
 table Directory {
@@ -89,6 +88,11 @@ Both index types use the same static tree.
 - The target page size is 8 KiB. An entry larger than the target is allowed.
   Internal pages MUST hold at least 2 entries, except the last page of a level.
 - Each key appears in exactly one leaf entry.
+- The reader starts at the root page, given by `root_offset` and `root_length`.
+- Pages do not record their type. A page at level `height`, counting the root as
+  level 1, is a leaf; pages above it are internal. With `height` = 1 the root is a
+  leaf.
+- An empty index has no pages: `height`, `root_offset` and `root_length` are 0.
 
 Entry: `varint key_length`, key bytes, value.
 
@@ -103,6 +107,25 @@ Posting lists are stored after the root page.
 
 A range scan locates the first and last leaf page. The bytes between them are
 consecutive pages and can be read in one request.
+
+### Example (informative)
+
+A unique B-tree on an `Int` column `parcel_id`, with `height` = 2,
+`root_offset` = 24000 and `root_length` = 60. Sizes are illustrative.
+
+| Blob position | Page   | Content |
+|---------------|--------|---------|
+| 0             | leaf 1 | keys 1000-1999 |
+| 8000          | leaf 2 | keys 2000-2999 |
+| 16000         | leaf 3 | keys 3000-3999 |
+| 24000         | root   | (1000 -> 0, 8000), (2000 -> 8000, 8000), (3000 -> 16000, 8000) |
+
+Lookup of `parcel_id` = 2345:
+
+1. Read 60 bytes at blob position 24000. This is level 1 of 2, so an internal page.
+2. The last key not above 2345 is 2000. Read 8000 bytes at blob position 8000.
+3. This is level 2 of 2, so a leaf. The entry for 2345 holds the feature offset.
+4. Read the feature from the data file.
 
 ## 8. B-tree keys
 
