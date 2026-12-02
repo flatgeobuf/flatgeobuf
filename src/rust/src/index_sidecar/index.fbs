@@ -1,0 +1,26 @@
+//namespace FlatGeobuf.Fgx;
+
+enum IndexType : ubyte { Unknown = 0, BTree = 1, Trigram = 2 }
+
+enum Normalization : ubyte { Exact = 0, SimpleCaseFold = 1 }
+
+table Index {
+  type: IndexType;
+  columns: [string] (required); // Header column names. Version 1: exactly one
+  normalization: Normalization;
+  unique: bool = false;         // BTree only: every key has exactly one feature
+  offset: ulong;                // Blob start, relative to the blob section
+  length: ulong;                // Blob length
+  root_offset: ulong;           // Root page position in bytes from the blob start
+  root_length: ulong;           // Root page size in bytes
+  height: ubyte;                // Number of page levels from root to leaf
+}
+
+table Directory {
+  data_size: ulong;                   // Size of the data file in bytes
+  header_sha256: [ubyte] (required);  // SHA-256 of magic bytes and header
+  data_sha256: [ubyte] (required);    // SHA-256 of the whole data file
+  indexes: [Index] (required);
+}
+
+root_type Directory;

@@ -1,0 +1,377 @@
+use super::*;
+use crate::{ColumnType, FgbWriter, FgbWriterOptions, GeometryType};
+use geozero::{ColumnValue, FeatureProperties, PropertyProcessor};
+use std::io::Cursor;
+
+struct Row {
+    id: i32,
+    grp: i32,
+    name: String,
+    score: f64,
+    ts: String,
+}
+
+fn rows(n: usize) -> Vec<Row> {
+    let words = [
+        "Alpha",
+        "BETA",
+        "gamma",
+        "Delta",
+        "Stra\u{df}e",
+        "\u{c4}rger",
+        "omega",
+    ];
+    (0..n)
+        .map(|i| Row {
+            id: i as i32 * 3 - 100,
+            grp: (i % 10) as i32,
+            name: format!(
+                "{} {} #{i:05}",
+                words[i % words.len()],
+                words[(i / 7) % words.len()]
+            ),
+            score: if i % 50 == 0 {
+                -0.0
+            } else {
+                (i % 97) as f64 / 4.0 - 5.0
+            },
+            ts: format!("20{:02}-{:02}-15T10:00:00Z", i % 30, i % 12 + 1),
+        })
+        .collect()
+}
+
+fn build(rows: &[Row], spatial: bool) -> Vec<u8> {
+    let mut w = FgbWriter::create_with_options(
+        "t",
+        GeometryType::Point,
+        FgbWriterOptions {
+            write_index: spatial,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.add_column("id", ColumnType::Int, |_, _| {});
+    w.add_column("grp", ColumnType::Int, |_, _| {});
+    w.add_column("name", ColumnType::String, |_, _| {});
+    w.add_column("score", ColumnType::Double, |_, _| {});
+    w.add_column("ts", ColumnType::DateTime, |_, _| {});
+    w.add_column("blob", ColumnType::Binary, |_, _| {});
+    for (i, r) in rows.iter().enumerate() {
+        let g: geo_types::Geometry<f64> =
+            geo_types::Point::new((i % 360) as f64 - 180.0, (i % 170) as f64 - 85.0).into();
+        w.add_feature_geom(g, |f| {
+            f.property(0, "id", &ColumnValue::Int(r.id)).unwrap();
+            f.property(1, "grp", &ColumnValue::Int(r.grp)).unwrap();
+            f.property(2, "name", &ColumnValue::String(&r.name))
+                .unwrap();
+            f.property(3, "score", &ColumnValue::Double(r.score))
+                .unwrap();
+            f.property(4, "ts", &ColumnValue::DateTime(&r.ts)).unwrap();
+            f.property(5, "blob", &ColumnValue::Binary(&[1, 2, 3]))
+                .unwrap();
+        })
+        .unwrap();
+    }
+    let mut out = Vec::new();
+    w.write(&mut out).unwrap();
+    out
+}
+
+fn sidecar(data: &[u8], specs: &[IndexSpec]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_sidecar(Cursor::new(data), specs, &mut out).unwrap();
+    out
+}
+
+/// (offset, id, name, grp) of each feature in file order, found by walking the feature
+/// section independently of the sidecar code.
+fn scan(data: &[u8]) -> Vec<(u64, i32, String, i32)> {
+    let mut f = FeatureFetcher::new(Cursor::new(data)).unwrap();
+    let h = crate::header_generated::size_prefixed_root_as_header(&data[8..]).unwrap();
+    let n = h.features_count() as usize;
+    let idx = if h.index_node_size() > 0 && n > 0 {
+        crate::packed_r_tree::PackedRTree::index_size(n, h.index_node_size())
+    } else {
+        0
+    };
+    let mut at = 12 + u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize + idx;
+    let mut pos = 0u64;
+    let mut out = Vec::new();
+    while at < data.len() {
+        let size = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let feat = f.get(pos).unwrap();
+        out.push((
+            pos,
+            feat.property::<i32>("id").unwrap(),
+            feat.property::<String>("name").unwrap(),
+            feat.property::<i32>("grp").unwrap(),
+        ));
+        pos += 4 + size as u64;
+        at += 4 + size;
+    }
+    out
+}
+
+fn open(sc: &[u8], data: &[u8]) -> SidecarReader<Cursor<Vec<u8>>> {
+    SidecarReader::open(Cursor::new(sc.to_vec()), &mut Cursor::new(data)).unwrap()
+}
+
+#[test]
+fn naming() {
+    assert_eq!(sidecar_name("parcels.fgb"), "parcels.fgb.fgx");
+}
+
+#[test]
+fn btree_lookup_and_range_with_and_without_spatial_index() {
+    let rs = rows(2500);
+    for spatial in [true, false] {
+        let data = build(&rs, spatial);
+        let sc = sidecar(
+            &data,
+            &[IndexSpec::unique_btree("id"), IndexSpec::btree("grp")],
+        );
+        let mut r = open(&sc, &data);
+        let all = scan(&data);
+        assert_eq!(all.len(), 2500);
+        for want in [-100, -97, 4, 1000, 7397, 7400] {
+            let exp: Vec<u64> = all.iter().filter(|x| x.1 == want).map(|x| x.0).collect();
+            assert_eq!(
+                r.lookup("id", KeyValue::Int(i64::from(want))).unwrap(),
+                exp,
+                "id {want}"
+            );
+        }
+        for g in 0..10 {
+            let mut exp: Vec<u64> = all.iter().filter(|x| x.3 == g).map(|x| x.0).collect();
+            exp.sort();
+            assert_eq!(r.lookup("grp", KeyValue::Int(i64::from(g))).unwrap(), exp);
+        }
+        let mut exp: Vec<u64> = all
+            .iter()
+            .filter(|x| x.1 >= 500 && x.1 < 900)
+            .map(|x| x.0)
+            .collect();
+        exp.sort();
+        let got = r
+            .range(
+                "id",
+                Bound::Included(KeyValue::Int(500)),
+                Bound::Excluded(KeyValue::Int(900)),
+            )
+            .unwrap();
+        assert_eq!(got, exp);
+        assert_eq!(
+            r.range("id", Bound::Unbounded, Bound::Unbounded)
+                .unwrap()
+                .len(),
+            2500
+        );
+        let got = r
+            .range("grp", Bound::Excluded(KeyValue::Int(7)), Bound::Unbounded)
+            .unwrap();
+        assert_eq!(got.len(), 500);
+        let empty = r
+            .range(
+                "id",
+                Bound::Included(KeyValue::Int(9)),
+                Bound::Excluded(KeyValue::Int(9)),
+            )
+            .unwrap();
+        assert!(empty.is_empty());
+        let mut f = FeatureFetcher::new(Cursor::new(&data)).unwrap();
+        let o = r.lookup("id", KeyValue::Int(497)).unwrap()[0];
+        assert_eq!(f.get(o).unwrap().property::<i32>("id").unwrap(), 497);
+    }
+}
+
+#[test]
+fn float_and_datetime_indexes() {
+    let rs = rows(600);
+    let data = build(&rs, true);
+    let sc = sidecar(&data, &[IndexSpec::btree("score"), IndexSpec::btree("ts")]);
+    let mut r = open(&sc, &data);
+    let exp = rs.iter().filter(|x| x.score == 0.0).count();
+    assert!(exp > 0);
+    assert_eq!(r.lookup("score", KeyValue::Float(0.0)).unwrap().len(), exp);
+    assert_eq!(r.lookup("score", KeyValue::Float(-0.0)).unwrap().len(), exp);
+    let n = rs.iter().filter(|x| x.ts == "2003-04-15T10:00:00Z").count();
+    assert!(n > 0);
+    let same_instant = KeyValue::DateTime("2003-04-15T12:00:00+02:00");
+    assert_eq!(r.lookup("ts", same_instant).unwrap().len(), n);
+    let from = Bound::Included(KeyValue::DateTime("2010-01-01T00:00:00Z"));
+    let got = r.range("ts", from, Bound::Unbounded).unwrap();
+    assert_eq!(
+        got.len(),
+        rs.iter().filter(|x| x.ts.as_str() >= "2010").count()
+    );
+}
+
+#[test]
+fn trigram_candidates_are_a_superset_and_exact_after_check() {
+    let rs = rows(3000);
+    let data = build(&rs, true);
+    let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
+    let mut r = open(&sc, &data);
+    let all = scan(&data);
+    let folded = |s: &str| super::codec::case_fold(s);
+    let pats = [
+        "alpha",
+        "BETA gam",
+        "#00042",
+        "stra\u{df}e",
+        "\u{e4}rger o",
+        "zzz",
+        "a #0",
+        "mega #02999",
+    ];
+    for pat in pats {
+        let cand = r.substring("name", pat).unwrap().unwrap();
+        let exp: Vec<u64> = all
+            .iter()
+            .filter(|x| folded(&x.2).contains(&folded(pat)))
+            .map(|x| x.0)
+            .collect();
+        assert!(
+            exp.iter().all(|o| cand.contains(o)),
+            "missing candidates for {pat:?}"
+        );
+        let mut f = FeatureFetcher::new(Cursor::new(&data)).unwrap();
+        let checked: Vec<u64> = cand
+            .iter()
+            .copied()
+            .filter(|&o| {
+                let name = f.get(o).unwrap().property::<String>("name").unwrap();
+                folded(&name).contains(&folded(pat))
+            })
+            .collect();
+        assert_eq!(checked, exp, "{pat:?}");
+    }
+    assert!(r.substring("name", "ab").unwrap().is_none());
+    assert!(r.substring("name", "\u{c4}\u{e4}").unwrap().is_none());
+}
+
+#[test]
+fn empty_index() {
+    let data = build(&[], true);
+    let sc = sidecar(
+        &data,
+        &[IndexSpec::unique_btree("id"), IndexSpec::trigram("name")],
+    );
+    let mut r = open(&sc, &data);
+    assert!(r.lookup("id", KeyValue::Int(1)).unwrap().is_empty());
+    assert!(
+        r.range("id", Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        r.substring("name", "abc").unwrap().unwrap(),
+        Vec::<u64>::new()
+    );
+}
+
+#[test]
+fn single_feature_is_a_root_leaf() {
+    let data = build(&rows(1), false);
+    let sc = sidecar(&data, &[IndexSpec::unique_btree("id")]);
+    let mut r = open(&sc, &data);
+    assert_eq!(r.lookup("id", KeyValue::Int(-100)).unwrap(), vec![0]);
+    assert!(r.lookup("id", KeyValue::Int(-99)).unwrap().is_empty());
+}
+
+#[test]
+fn deep_tree_with_long_keys() {
+    let rs: Vec<Row> = (0..12_000)
+        .map(|i| Row {
+            id: i,
+            grp: 0,
+            name: format!("{:0>150}", i * 7919 % 100_003),
+            score: 0.0,
+            ts: "2000-01-01T00:00:00Z".into(),
+        })
+        .collect();
+    let data = build(&rs, true);
+    let sc = sidecar(&data, &[IndexSpec::btree("name")]);
+    let dir = super::index_generated::size_prefixed_root_as_directory(&sc[8..]).unwrap();
+    let height = dir.indexes().get(0).height();
+    assert!(height >= 3, "height {height}");
+    let mut r = open(&sc, &data);
+    r.reset_stats();
+    let k = format!("{:0>150}", 39_595);
+    assert_eq!(r.lookup("name", KeyValue::Str(&k)).unwrap().len(), 1);
+    assert_eq!(r.stats().requests, u64::from(height));
+    assert_eq!(
+        r.range("name", Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .len(),
+        12_000
+    );
+}
+
+#[test]
+fn rejects_stale_and_foreign_sidecars() {
+    let a = build(&rows(50), true);
+    let b = build(&rows(51), true);
+    let sc = sidecar(&a, &[IndexSpec::btree("id")]);
+    assert!(SidecarReader::open(Cursor::new(sc.clone()), &mut Cursor::new(&b)).is_err());
+    // Same size and header, different content: only the full hash notices.
+    let mut c = a.clone();
+    let last = c.len() - 1;
+    c[last] ^= 1;
+    let r = SidecarReader::open(Cursor::new(sc.clone()), &mut Cursor::new(&c)).unwrap();
+    assert!(r.verify_data_hash(&mut Cursor::new(&c)).is_err());
+    assert!(r.verify_data_hash(&mut Cursor::new(&a)).is_ok());
+    let mut bad = sc.clone();
+    bad[0] = b'x';
+    assert!(SidecarReader::open(Cursor::new(bad), &mut Cursor::new(&a)).is_err());
+}
+
+#[test]
+fn writer_rejects_bad_input() {
+    let data = build(&rows(20), true);
+    let fails = |spec: IndexSpec| write_sidecar(Cursor::new(&data), &[spec], Vec::new()).is_err();
+    assert!(fails(IndexSpec::btree("nope")));
+    assert!(fails(IndexSpec::btree("blob")));
+    assert!(fails(IndexSpec::trigram("id")));
+    assert!(fails(IndexSpec::unique_btree("grp")));
+    assert!(!fails(IndexSpec::btree("id")));
+}
+
+#[test]
+fn query_errors() {
+    let data = build(&rows(30), true);
+    let sc = sidecar(&data, &[IndexSpec::btree("id")]);
+    let mut r = open(&sc, &data);
+    assert!(r.has_btree("id"));
+    assert!(!r.has_trigram("id"));
+    assert!(r.lookup("grp", KeyValue::Int(1)).is_err());
+    assert!(r.lookup("id", KeyValue::Str("x")).is_err());
+}
+
+#[test]
+fn corrupt_pages_error_instead_of_panicking() {
+    let data = build(&rows(500), true);
+    let sc = sidecar(
+        &data,
+        &[IndexSpec::btree("grp"), IndexSpec::trigram("name")],
+    );
+    let start = sc.len() - 3000;
+    for i in (start..sc.len()).step_by(7) {
+        let mut bad = sc.clone();
+        bad[i] ^= 0xff;
+        if let Ok(mut r) = SidecarReader::open(Cursor::new(bad), &mut Cursor::new(&data)) {
+            let _ = r.lookup("grp", KeyValue::Int(3));
+            let _ = r.range("grp", Bound::Unbounded, Bound::Unbounded);
+            let _ = r.substring("name", "alpha");
+        }
+    }
+}
+
+#[test]
+fn intersect_lists() {
+    assert_eq!(intersect(&[1, 3, 5, 9], &[3, 4, 9, 10]), vec![3, 9]);
+    assert!(intersect(&[], &[1]).is_empty());
+}
+
+#[allow(dead_code)]
+fn _unused(_: &dyn PropertyProcessor) {}
