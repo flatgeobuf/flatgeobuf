@@ -205,7 +205,8 @@ export async function readMetadata(url: string, nocache = false, headers: Header
     const assumedHeaderLength = 2024;
 
     const httpClient = new HttpRangeClient(url, nocache, headers);
-    let bytes = new Uint8Array(await httpClient.getRange(0, assumedHeaderLength, 'read metadata'));
+    const prefixLength = magicbytes.length + SIZE_PREFIX_LEN;
+    let bytes = new Uint8Array(await httpClient.getRange(0, assumedHeaderLength, 'read metadata', prefixLength));
     if (!bytes.subarray(0, 3).every((v, i) => magicbytes[i] === v)) throw new Error('Not a FlatGeobuf file');
 
     const headerLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
@@ -214,7 +215,7 @@ export async function readMetadata(url: string, nocache = false, headers: Header
     );
     if (headerLength > HEADER_MAX_BUFFER_SIZE || headerLength < 8) throw new Error('Invalid header size');
 
-    const headerEnd = magicbytes.length + SIZE_PREFIX_LEN + headerLength;
+    const headerEnd = prefixLength + headerLength;
     if (bytes.byteLength < headerEnd) {
         bytes = new Uint8Array(await httpClient.getRange(0, headerEnd, 'read metadata'));
     }

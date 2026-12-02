@@ -1,4 +1,4 @@
-use super::error::Result;
+use super::error::{HttpError, Result};
 use super::range_client::AsyncHttpRangeClient;
 use bytes::{BufMut, BytesMut};
 use std::cmp::{max, min};
@@ -106,7 +106,15 @@ impl<T: AsyncHttpRangeClient> AsyncBufferedHttpRangeClient<T> {
                 range_end(range_begin, range_length)
             );
             let range = self.buffer.range(range_begin, range_length);
-            let bytes = self.http_client.get_range(&self.url, &range).await?;
+            let needed = begin + length - range_begin;
+            let bytes = match self.http_client.get_range(&self.url, &range).await {
+                // A strict server can refuse the prefetched tail even when all required bytes exist.
+                Err(HttpError::HttpStatus(416)) if needed > 0 && range_length > needed => {
+                    let range = self.buffer.range(range_begin, needed);
+                    self.http_client.get_range(&self.url, &range).await?
+                }
+                result => result?,
+            };
             let eff_len = bytes.len();
             self.buffer.buf.put(bytes);
             min(range_begin - begin + eff_len, length)

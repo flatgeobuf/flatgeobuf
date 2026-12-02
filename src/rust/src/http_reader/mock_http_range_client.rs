@@ -80,9 +80,12 @@ impl AsyncHttpRangeClient for MockHttpRangeClient {
             .seek(SeekFrom::Start(range.start))
             .expect("unable to seek test reader");
         let mut output = vec![0; request_length as usize];
-        file_reader
-            .read_exact(&mut output)
-            .expect("failed to read from test reader");
+        if let Err(err) = file_reader.read_exact(&mut output) {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Err(crate::http_range_client::HttpError::HttpStatus(416));
+            }
+            panic!("failed to read from test reader: {err}");
+        }
         Ok(Bytes::from(output))
     }
 
