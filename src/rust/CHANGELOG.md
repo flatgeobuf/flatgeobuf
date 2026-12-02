@@ -1,11 +1,6 @@
 # Changelog
 
-## [7.0.0] - Unreleased
-
-- [rust] Upgrade to flatbuffers 25.12.19 (runtime and generated code). The generated code is now
-  produced unmodified by `flatc` 25.12.19, and the hand-applied lifetime fixes are no longer needed.
-  Files written by this version are byte-identical to those written by the previous version.
-  The other FGB clients are not upgraded together with this.
+## [7.0.0] - 2026-12-02
 
 - [rust] **Breaking:** Adopt the async parts of [`http-range-client`](https://github.com/pka/http-range-client)
   into the crate as `flatgeobuf::http_range_client` (behind the `http` feature), and drop the dependency.
@@ -22,6 +17,10 @@
   `async-trait` macro, which is removed as a dependency. Implementations must remove their
   `#[async_trait]` attribute and write plain `async fn`s (implementations using `#[async_trait]`
   fail to compile with E0195). The returned futures must be `Send`, except on `wasm32`.
+- [rust] Upgrade to flatbuffers 25.12.19 (runtime and generated code). The generated code is now
+  produced unmodified by `flatc` 25.12.19, and the hand-applied lifetime fixes are no longer needed.
+  Files written by this version are byte-identical to those written by the previous version.
+  The other FGB clients are not upgraded together with this.
 - [rust] `HttpError` no longer depends on `thiserror`, and request logging no longer uses `read-logger`.
   Range requests are logged with the `log` crate at `debug` level, and reads at `trace` level.
 - [rust] The crate now includes code licensed `MIT OR Apache-2.0` (see `src/http_range_client/`)
