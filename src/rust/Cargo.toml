@@ -20,8 +20,12 @@ default-tls = ["reqwest?/default-tls"]
 [dependencies]
 # chore: FlatBuffers does not follow SemVer, but rather uses a format of the date of the release.
 # So we should match versions exactly and bump only explicitly.
-# Updates are typically synchronized across all FGB clients, and codegen should be rerun after updating.
-flatbuffers = "=24.12.23"
+# The generated code (`src/header_generated.rs`, `src/feature_generated.rs`) must be produced by the
+# `flatc` release with the same version as this runtime: build `flatc` from the matching
+# `v<version>` tag of google/flatbuffers and run `script/gen_rust.sh`. Do not edit the generated
+# files by hand.
+# The Rust runtime is bumped independently of the other FGB clients; the wire format is unchanged.
+flatbuffers = "=25.12.19"
 byteorder = "1.5.1"
 geozero = { version = "0.15.1", default-features = false }
 geo-traits = "0.3"
