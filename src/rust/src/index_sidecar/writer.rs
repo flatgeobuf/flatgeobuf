@@ -296,6 +296,7 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
                 root_offset: blob.root_offset,
                 root_length: blob.root_length,
                 height: blob.height,
+                upper_length: blob.upper_length,
             },
         ));
         blob_pos += length;

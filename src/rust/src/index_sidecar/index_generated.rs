@@ -210,6 +210,7 @@ impl<'a> Index<'a> {
     pub const VT_ROOT_OFFSET: ::flatbuffers::VOffsetT = 16;
     pub const VT_ROOT_LENGTH: ::flatbuffers::VOffsetT = 18;
     pub const VT_HEIGHT: ::flatbuffers::VOffsetT = 20;
+    pub const VT_UPPER_LENGTH: ::flatbuffers::VOffsetT = 22;
 
     #[inline]
     pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -226,6 +227,7 @@ impl<'a> Index<'a> {
         args: &'args IndexArgs<'args>,
     ) -> ::flatbuffers::WIPOffset<Index<'bldr>> {
         let mut builder = IndexBuilder::new(_fbb);
+        builder.add_upper_length(args.upper_length);
         builder.add_root_length(args.root_length);
         builder.add_root_offset(args.root_offset);
         builder.add_length(args.length);
@@ -329,6 +331,17 @@ impl<'a> Index<'a> {
         // which contains a valid value in this slot
         unsafe { self._tab.get::<u8>(Index::VT_HEIGHT, Some(0)).unwrap() }
     }
+    #[inline]
+    pub fn upper_length(&self) -> u64 {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe {
+            self._tab
+                .get::<u64>(Index::VT_UPPER_LENGTH, Some(0))
+                .unwrap()
+        }
+    }
 }
 
 impl ::flatbuffers::Verifiable for Index<'_> {
@@ -349,6 +362,7 @@ impl ::flatbuffers::Verifiable for Index<'_> {
             .visit_field::<u64>("root_offset", Self::VT_ROOT_OFFSET, false)?
             .visit_field::<u64>("root_length", Self::VT_ROOT_LENGTH, false)?
             .visit_field::<u8>("height", Self::VT_HEIGHT, false)?
+            .visit_field::<u64>("upper_length", Self::VT_UPPER_LENGTH, false)?
             .finish();
         Ok(())
     }
@@ -367,6 +381,7 @@ pub struct IndexArgs<'a> {
     pub root_offset: u64,
     pub root_length: u64,
     pub height: u8,
+    pub upper_length: u64,
 }
 impl<'a> Default for IndexArgs<'a> {
     #[inline]
@@ -381,6 +396,7 @@ impl<'a> Default for IndexArgs<'a> {
             root_offset: 0,
             root_length: 0,
             height: 0,
+            upper_length: 0,
         }
     }
 }
@@ -440,6 +456,11 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> IndexBuilder<'a, 'b, A> {
         self.fbb_.push_slot::<u8>(Index::VT_HEIGHT, height, 0);
     }
     #[inline]
+    pub fn add_upper_length(&mut self, upper_length: u64) {
+        self.fbb_
+            .push_slot::<u64>(Index::VT_UPPER_LENGTH, upper_length, 0);
+    }
+    #[inline]
     pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> IndexBuilder<'a, 'b, A> {
         let start = _fbb.start_table();
         IndexBuilder {
@@ -467,6 +488,7 @@ impl ::core::fmt::Debug for Index<'_> {
         ds.field("root_offset", &self.root_offset());
         ds.field("root_length", &self.root_length());
         ds.field("height", &self.height());
+        ds.field("upper_length", &self.upper_length());
         ds.finish()
     }
 }

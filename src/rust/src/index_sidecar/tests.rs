@@ -299,7 +299,17 @@ fn deep_tree_with_long_keys() {
     r.reset_stats();
     let k = format!("{:0>150}", 39_595);
     assert_eq!(r.lookup("name", KeyValue::Str(&k)).unwrap().len(), 1);
-    assert_eq!(r.stats().requests, u64::from(height));
+    // Root-first layout: one request for all internal pages, one for the leaf.
+    let idx = dir.indexes().get(0);
+    assert_eq!(idx.root_offset(), 0);
+    assert!(idx.upper_length() >= idx.root_length());
+    assert_eq!(r.stats().requests, 2);
+    assert_eq!(r.stats().rounds, 2);
+    // The internal pages are now cached: only the leaf is fetched.
+    r.reset_stats();
+    let k2 = format!("{:0>150}", 7_919);
+    assert_eq!(r.lookup("name", KeyValue::Str(&k2)).unwrap().len(), 1);
+    assert_eq!(r.stats().requests, 1);
     assert_eq!(
         r.range("name", Bound::Unbounded, Bound::Unbounded)
             .unwrap()
@@ -375,3 +385,81 @@ fn intersect_lists() {
 
 #[allow(dead_code)]
 fn _unused(_: &dyn PropertyProcessor) {}
+
+/// A source that counts calls, to check opening and batching.
+struct Counting {
+    data: Vec<u8>,
+    calls: std::rc::Rc<std::cell::Cell<(u64, u64)>>, // (read_range calls, read_ranges calls)
+}
+
+impl RangeRead for Counting {
+    fn read_range(&mut self, offset: u64, len: u64) -> crate::Result<Vec<u8>> {
+        let (a, b) = self.calls.get();
+        self.calls.set((a + 1, b));
+        let s = (offset as usize).min(self.data.len());
+        let e = (s + len as usize).min(self.data.len());
+        Ok(self.data[s..e].to_vec())
+    }
+    fn read_ranges(&mut self, ranges: &[(u64, u64)]) -> crate::Result<Vec<Vec<u8>>> {
+        let (a, b) = self.calls.get();
+        self.calls.set((a, b + 1));
+        ranges
+            .iter()
+            .map(|&(o, l)| {
+                let s = (o as usize).min(self.data.len());
+                let e = (s + l as usize).min(self.data.len());
+                Ok(self.data[s..e].to_vec())
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn open_is_one_request_and_trigram_lookups_are_batched() {
+    let rs = rows(3000);
+    let data = build(&rs, true);
+    let sc = sidecar(
+        &data,
+        &[IndexSpec::unique_btree("id"), IndexSpec::trigram("name")],
+    );
+    let calls = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+    let src = Counting {
+        data: sc.clone(),
+        calls: calls.clone(),
+    };
+    let mut r = SidecarReader::open(src, &mut Cursor::new(&data)).unwrap();
+    assert_eq!(calls.get(), (1, 0), "open needs one read");
+    assert_eq!(r.stats().requests, 1);
+    // A multi-trigram substring query descends all keys together: a few batches, however
+    // many trigrams the pattern has.
+    r.reset_stats();
+    let cand = r.substring("name", "alpha beta #000").unwrap().unwrap();
+    assert!(!cand.is_empty());
+    let rounds = r.stats().rounds;
+    assert!(rounds <= 8, "rounds {rounds}");
+    assert!(
+        r.stats().requests > rounds,
+        "requests should be batched into fewer rounds"
+    );
+    let (single, batches) = calls.get();
+    assert_eq!(single, 1);
+    assert!(batches >= 1);
+}
+
+#[test]
+fn short_reads_are_rejected() {
+    struct Short(Vec<u8>);
+    impl RangeRead for Short {
+        fn read_range(&mut self, offset: u64, len: u64) -> crate::Result<Vec<u8>> {
+            let s = (offset as usize).min(self.0.len());
+            let e = (s + len as usize).min(self.0.len());
+            // Drops the last byte of every range after the open prefix.
+            Ok(self.0[s..e.saturating_sub(usize::from(offset > 0))].to_vec())
+        }
+    }
+    let data = build(&rows(2000), true);
+    let sc = sidecar(&data, &[IndexSpec::btree("grp")]);
+    if let Ok(mut r) = SidecarReader::open(Short(sc), &mut Cursor::new(&data)) {
+        assert!(r.range("grp", Bound::Unbounded, Bound::Unbounded).is_err());
+    }
+}

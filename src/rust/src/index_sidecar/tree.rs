@@ -3,6 +3,7 @@
 use super::codec::{KeyKind, cmp_keys, fail, get_varint, put_varint, varint_len};
 use crate::error::Result;
 use std::cmp::Ordering;
+use std::ops::Range;
 
 /// Target page size in bytes.
 pub(crate) const PAGE_TARGET: usize = 8 * 1024;
@@ -11,7 +12,14 @@ pub(crate) const MAX_READ: u64 = 64 * 1024 * 1024;
 
 /// Source of byte ranges, for example a local file or HTTP range requests.
 pub trait RangeRead {
+    /// Up to `len` bytes starting at `offset`; fewer only if the source ends first.
     fn read_range(&mut self, offset: u64, len: u64) -> Result<Vec<u8>>;
+
+    /// Several ranges that do not depend on each other. Implementations backed by a
+    /// network SHOULD issue them concurrently; the default reads them one by one.
+    fn read_ranges(&mut self, ranges: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        ranges.iter().map(|&(o, l)| self.read_range(o, l)).collect()
+    }
 }
 
 impl<T: std::io::Read + std::io::Seek> RangeRead for T {
@@ -20,14 +28,16 @@ impl<T: std::io::Read + std::io::Seek> RangeRead for T {
             return fail("range read too large");
         }
         self.seek(std::io::SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; len as usize];
-        self.read_exact(&mut buf)?;
+        let mut buf = Vec::new();
+        let mut limited = std::io::Read::take(self, len);
+        std::io::Read::read_to_end(&mut limited, &mut buf)?;
         Ok(buf)
     }
 }
 
 pub(crate) struct TreeBlob {
     pub bytes: Vec<u8>,
+    pub upper_length: u64,
     pub root_offset: u64,
     pub root_length: u64,
     pub height: u8,
@@ -69,41 +79,6 @@ pub(crate) fn decode_list(buf: &[u8], count: u64) -> Result<Vec<u64>> {
     Ok(out)
 }
 
-struct PageRef {
-    first_key: Vec<u8>,
-    offset: u64,
-    length: u64,
-}
-
-/// Group encoded entries into pages: close a page once it reaches the target size and holds
-/// at least `min_entries` entries.
-fn pack(entries: &[(Vec<u8>, Vec<u8>)], min_entries: usize, out: &mut Vec<u8>) -> Vec<PageRef> {
-    let mut refs = Vec::new();
-    let mut i = 0;
-    while i < entries.len() {
-        let start = i;
-        let mut size = 4;
-        while i < entries.len() {
-            size += entries[i].1.len();
-            i += 1;
-            if size >= PAGE_TARGET && i - start >= min_entries {
-                break;
-            }
-        }
-        let offset = out.len() as u64;
-        out.extend_from_slice(&((i - start) as u32).to_le_bytes());
-        for e in &entries[start..i] {
-            out.extend_from_slice(&e.1);
-        }
-        refs.push(PageRef {
-            first_key: entries[start].0.clone(),
-            offset,
-            length: out.len() as u64 - offset,
-        });
-    }
-    refs
-}
-
 fn entry_head(key: &[u8]) -> Vec<u8> {
     let mut e = Vec::new();
     put_varint(&mut e, key.len() as u64);
@@ -111,17 +86,53 @@ fn entry_head(key: &[u8]) -> Vec<u8> {
     e
 }
 
+fn leaf_entry(key: &[u8], offs: &[u64], list_start: u64, rel: u64, len: u64) -> Vec<u8> {
+    let mut e = entry_head(key);
+    put_varint(&mut e, offs.len() as u64);
+    if offs.len() == 1 {
+        put_varint(&mut e, offs[0]);
+    } else {
+        put_varint(&mut e, list_start + rel);
+        put_varint(&mut e, len);
+    }
+    e
+}
+
+/// Group entries of the given encoded sizes into pages: close a page once it reaches the
+/// target size and holds at least `min_entries` entries.
+fn group(sizes: &[usize], min_entries: usize) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < sizes.len() {
+        let start = i;
+        let mut size = 4;
+        while i < sizes.len() {
+            size += sizes[i];
+            i += 1;
+            if size >= PAGE_TARGET && i - start >= min_entries {
+                break;
+            }
+        }
+        out.push(start..i);
+    }
+    out
+}
+
 /// Build the tree for entries sorted by key, each with ascending feature offsets.
+///
+/// Layout: internal pages from the root down, then leaf pages, then posting lists. Page
+/// boundaries are fixed first, then the offsets stored in pages are computed by iterating
+/// to a fixed point (sizes only grow with the offsets, so this converges).
 pub(crate) fn build_tree(entries: &[(Vec<u8>, Vec<u64>)]) -> TreeBlob {
     if entries.is_empty() {
         return TreeBlob {
             bytes: Vec::new(),
+            upper_length: 0,
             root_offset: 0,
             root_length: 0,
             height: 0,
         };
     }
-    // Posting lists, in key order, relative to the start of the list section.
     let mut lists = Vec::new();
     let mut list_loc = Vec::new();
     for (_, offs) in entries {
@@ -133,63 +144,101 @@ pub(crate) fn build_tree(entries: &[(Vec<u8>, Vec<u64>)]) -> TreeBlob {
             list_loc.push((0, 0));
         }
     }
-    // The leaf entries hold absolute list offsets, which depend on the size of the page
-    // section: iterate until it is stable (varint widths only grow, so this converges).
-    let mut list_start = 0u64;
-    loop {
-        let mut pages = Vec::new();
-        let leaf_entries: Vec<(Vec<u8>, Vec<u8>)> = entries
+    // Page boundaries, decided with typical offset widths.
+    let proxy = (lists.len() + entries.len() * 16) as u64;
+    let leaf_sizes: Vec<usize> = entries
+        .iter()
+        .zip(&list_loc)
+        .map(|((k, o), &(rel, len))| leaf_entry(k, o, proxy, rel, len).len())
+        .collect();
+    let mut groups = vec![group(&leaf_sizes, 1)];
+    let mut firsts: Vec<Vec<&[u8]>> = vec![
+        groups[0]
             .iter()
-            .zip(&list_loc)
-            .map(|((k, offs), &(rel, len))| {
-                let mut e = entry_head(k);
-                put_varint(&mut e, offs.len() as u64);
-                if offs.len() == 1 {
-                    put_varint(&mut e, offs[0]);
-                } else {
-                    put_varint(&mut e, list_start + rel);
-                    put_varint(&mut e, len);
-                }
-                (k.clone(), e)
+            .map(|g| entries[g.start].0.as_slice())
+            .collect(),
+    ];
+    while groups.last().map_or(0, Vec::len) > 1 {
+        let below = firsts.last().cloned().unwrap_or_default();
+        let sizes: Vec<usize> = below
+            .iter()
+            .map(|k| {
+                varint_len(k.len() as u64)
+                    + k.len()
+                    + varint_len(proxy)
+                    + varint_len(PAGE_TARGET as u64)
             })
             .collect();
-        let mut level = pack(&leaf_entries, 1, &mut pages);
-        let mut height = 1u8;
-        let mut root = (0u64, pages.len() as u64);
-        while level.len() > 1 {
-            let parents: Vec<(Vec<u8>, Vec<u8>)> = level
-                .iter()
-                .map(|p| {
-                    let mut e = entry_head(&p.first_key);
-                    put_varint(&mut e, p.offset);
-                    put_varint(&mut e, p.length);
-                    (p.first_key.clone(), e)
-                })
-                .collect();
-            level = pack(&parents, 2, &mut pages);
-            height += 1;
+        let g = group(&sizes, 2);
+        let f = g.iter().map(|r| below[r.start]).collect();
+        groups.push(g);
+        firsts.push(f);
+    }
+    let height = groups.len();
+    let mut guess_upper = vec![0usize; height - 1]; // internal level sizes, top down
+    let mut guess_leaves = 0usize;
+    loop {
+        let upper_len: usize = guess_upper.iter().sum();
+        let list_start = (upper_len + guess_leaves) as u64;
+        let mut leaves = Vec::new();
+        let mut child_pos: Vec<(u64, u64)> = Vec::new();
+        for g in &groups[0] {
+            let off = (upper_len + leaves.len()) as u64;
+            leaves.extend_from_slice(&((g.end - g.start) as u32).to_le_bytes());
+            for i in g.clone() {
+                let (k, o) = &entries[i];
+                let (rel, len) = list_loc[i];
+                leaves.extend(leaf_entry(k, o, list_start, rel, len));
+            }
+            child_pos.push((off, (upper_len + leaves.len()) as u64 - off));
         }
-        if let Some(r) = level.first() {
-            root = (r.offset, r.length);
+        let mut levels: Vec<Vec<u8>> = Vec::new(); // bottom up
+        for k in 1..height {
+            let start: usize = guess_upper[..height - 1 - k].iter().sum();
+            let mut bytes = Vec::new();
+            let mut pos = Vec::new();
+            for g in &groups[k] {
+                let off = (start + bytes.len()) as u64;
+                bytes.extend_from_slice(&((g.end - g.start) as u32).to_le_bytes());
+                for c in g.clone() {
+                    bytes.extend(entry_head(firsts[k - 1][c]));
+                    put_varint(&mut bytes, child_pos[c].0);
+                    put_varint(&mut bytes, child_pos[c].1);
+                }
+                pos.push((off, (start + bytes.len()) as u64 - off));
+            }
+            child_pos = pos;
+            levels.push(bytes);
         }
-        if pages.len() as u64 == list_start {
-            pages.extend_from_slice(&lists);
+        let actual_upper: Vec<usize> = levels.iter().rev().map(Vec::len).collect();
+        if actual_upper == guess_upper && leaves.len() == guess_leaves {
+            let mut bytes = Vec::new();
+            for l in levels.iter().rev() {
+                bytes.extend_from_slice(l);
+            }
+            bytes.extend_from_slice(&leaves);
+            bytes.extend_from_slice(&lists);
+            let root = child_pos[0];
             return TreeBlob {
-                bytes: pages,
+                bytes,
+                upper_length: upper_len as u64,
                 root_offset: root.0,
                 root_length: root.1,
-                height,
+                height: height as u8,
             };
         }
-        list_start = pages.len() as u64;
+        guess_upper = actual_upper;
+        guess_leaves = leaves.len();
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Loc {
     Inline(u64),
     List { offset: u64, length: u64 },
 }
 
+#[derive(Clone)]
 pub(crate) struct LeafEntry {
     pub key: Vec<u8>,
     pub count: u64,
@@ -285,9 +334,4 @@ pub(crate) fn last_le(children: &[ChildEntry], kind: KeyKind, key: &[u8]) -> Opt
     children
         .partition_point(|c| cmp_keys(kind, &c.key, key) != Ordering::Greater)
         .checked_sub(1)
-}
-
-#[allow(dead_code)]
-pub(crate) fn encoded_entry_len(key_len: usize, rest: usize) -> usize {
-    varint_len(key_len as u64) + key_len + rest
 }

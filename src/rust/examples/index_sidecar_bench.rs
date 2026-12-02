@@ -47,36 +47,63 @@ fn serve(body: Vec<u8>) -> (String, Arc<AtomicU64>) {
     (addr, hits)
 }
 
-/// Sidecar source reading over HTTP range requests.
-struct HttpRange(String);
+/// Sidecar source reading over HTTP range requests. With `parallel`, the ranges of a batch
+/// are requested concurrently on separate connections.
+struct HttpRange {
+    addr: String,
+    parallel: bool,
+}
+
+fn http_get(addr: &str, offset: u64, len: u64) -> flatgeobuf::Result<Vec<u8>> {
+    let mut c = TcpStream::connect(addr)?;
+    write!(
+        c,
+        "GET /x.fgx HTTP/1.1\r\nHost: x\r\nRange: bytes={}-{}\r\nConnection: close\r\n\r\n",
+        offset,
+        offset + len - 1
+    )?;
+    let mut rd = BufReader::new(c);
+    let mut line = String::new();
+    rd.read_line(&mut line)?;
+    assert!(line.contains("206"), "{line}");
+    let mut n = 0usize;
+    loop {
+        line.clear();
+        rd.read_line(&mut line)?;
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            n = v.trim().parse().unwrap();
+        }
+    }
+    let mut out = vec![0u8; n];
+    rd.read_exact(&mut out)?;
+    Ok(out)
+}
 
 impl RangeRead for HttpRange {
     fn read_range(&mut self, offset: u64, len: u64) -> flatgeobuf::Result<Vec<u8>> {
-        let mut c = TcpStream::connect(&self.0)?;
-        write!(
-            c,
-            "GET /x.fgx HTTP/1.1\r\nHost: x\r\nRange: bytes={}-{}\r\nConnection: close\r\n\r\n",
-            offset,
-            offset + len - 1
-        )?;
-        let mut rd = BufReader::new(c);
-        let mut line = String::new();
-        rd.read_line(&mut line)?;
-        assert!(line.contains("206"), "{line}");
-        let mut n = 0usize;
-        loop {
-            line.clear();
-            rd.read_line(&mut line)?;
-            if line.trim().is_empty() {
-                break;
-            }
-            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                n = v.trim().parse().unwrap();
-            }
+        http_get(&self.addr, offset, len)
+    }
+
+    fn read_ranges(&mut self, ranges: &[(u64, u64)]) -> flatgeobuf::Result<Vec<Vec<u8>>> {
+        if !self.parallel {
+            return ranges
+                .iter()
+                .map(|&(o, l)| http_get(&self.addr, o, l))
+                .collect();
         }
-        let mut out = vec![0u8; n];
-        rd.read_exact(&mut out)?;
-        Ok(out)
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = ranges
+                .iter()
+                .map(|&(o, l)| {
+                    let a = &self.addr;
+                    sc.spawn(move || http_get(a, o, l))
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        })
     }
 }
 
@@ -208,29 +235,61 @@ fn main() -> Res<()> {
     }
 
     // The same queries with the sidecar behind real HTTP range requests.
+    println!("\nover HTTP, sidecar only (each hit also costs one data file range request):");
     let (addr, hits) = serve(sc.clone());
-    let mut h = SidecarReader::open(HttpRange(addr), &mut Cursor::new(&data))?;
-    println!(
-        "\nover HTTP (sidecar requests only; each hit also costs one data file range request):"
-    );
-    let t = Instant::now();
-    let got = h.lookup("id", KeyValue::Int((n as i64 / 3) * 7))?;
-    println!(
-        "id lookup: {} hit, {} HTTP requests incl. open, {:?} total",
-        got.len(),
-        hits.load(Ordering::SeqCst),
-        t.elapsed()
-    );
-    for pat in ["kamiren", "ox street 17"] {
+    let mut h = SidecarReader::open(
+        HttpRange {
+            addr: addr.clone(),
+            parallel: true,
+        },
+        &mut Cursor::new(&data),
+    )?;
+    println!("open: {} HTTP requests", hits.load(Ordering::SeqCst));
+    type Query<'a> = &'a mut dyn FnMut(&mut SidecarReader<HttpRange>) -> flatgeobuf::Result<usize>;
+    let count = |h: &mut SidecarReader<HttpRange>, what: &str, f: Query| -> Res<()> {
         let b = hits.load(Ordering::SeqCst);
+        h.reset_stats();
         let t = Instant::now();
-        let c = h.substring("name", pat)?.unwrap();
+        let n = f(h)?;
+        let st = h.stats();
         println!(
-            "substring {pat:?}: {} candidates, {} HTTP requests, {:?}",
-            c.len(),
+            "{what}: {n} results, {} HTTP requests in {} sequential rounds, {} bytes, {:?}",
             hits.load(Ordering::SeqCst) - b,
+            st.rounds,
+            st.bytes,
             t.elapsed()
         );
+        Ok(())
+    };
+    let key = (n as i64 / 3) * 7;
+    count(
+        &mut h,
+        "id lookup (first, loads internal pages)",
+        &mut |h| Ok(h.lookup("id", KeyValue::Int(key))?.len()),
+    )?;
+    count(
+        &mut h,
+        "id lookup (repeat, internal pages cached)",
+        &mut |h| Ok(h.lookup("id", KeyValue::Int(key + 7))?.len()),
+    )?;
+    for pat in ["kamiren", "ox street 17"] {
+        count(&mut h, &format!("substring {pat:?}"), &mut |h| {
+            Ok(h.substring("name", pat)?.map_or(0, |c| c.len()))
+        })?;
     }
+    // Same queries without concurrent requests: every request is its own round trip.
+    let mut seq = SidecarReader::open(
+        HttpRange {
+            addr,
+            parallel: false,
+        },
+        &mut Cursor::new(&data),
+    )?;
+    seq.reset_stats();
+    seq.substring("name", "ox street 17")?;
+    println!(
+        "substring \"ox street 17\" without concurrent requests: {} sequential round trips",
+        seq.stats().requests
+    );
     Ok(())
 }

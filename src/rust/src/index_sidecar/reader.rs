@@ -1,7 +1,10 @@
 use super::MAGIC;
 use super::codec::{KeyKind, KeyValue, case_fold, cmp_keys, fail, key_from_query, trigrams};
 use super::index_generated::{IndexType, Normalization, size_prefixed_root_as_directory};
-use super::tree::{LeafEntry, Loc, RangeRead, decode_list, last_le, parse_internal, parse_leaf};
+use super::tree::{
+    ChildEntry, LeafEntry, Loc, MAX_READ, RangeRead, decode_list, last_le, parse_internal,
+    parse_leaf,
+};
 use crate::error::{Error, Result};
 use crate::header_generated::{ColumnType, size_prefixed_root_as_header};
 use crate::properties_reader::FgbFeature;
@@ -18,16 +21,27 @@ const COALESCE_GAP: u64 = 4096;
 /// A substring query stops fetching posting lists once this few candidates remain, because
 /// reading the candidate features is cheaper than reading more lists.
 const SKIP_BELOW: usize = 32;
+/// Bytes requested first when opening, so the directory usually arrives in one request.
+const OPEN_PREFIX: u64 = 4096;
+/// Internal pages are kept in memory when they take at most this many bytes.
+const UPPER_CACHE_MAX: u64 = 4 * 1024 * 1024;
+/// Posting lists fetched per round after the rarest one.
+const LIST_BATCH: usize = 4;
 
 /// Requests and bytes read from the sidecar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
+    /// Ranges fetched from the source; each is one request.
     pub requests: u64,
     pub bytes: u64,
+    /// Sequential batches: requests of one batch do not depend on each other.
+    pub rounds: u64,
 }
 
 #[derive(Clone)]
 struct Idx {
+    pos: usize,
+    upper_length: u64,
     type_: IndexType,
     column: String,
     kind: KeyKind,
@@ -40,6 +54,8 @@ struct Idx {
 
 pub struct SidecarReader<R: RangeRead> {
     src: R,
+    prefix: Vec<u8>,
+    upper: Vec<Option<Vec<u8>>>,
     blob_start: u64,
     data_sha256: Vec<u8>,
     indexes: Vec<Idx>,
@@ -80,23 +96,31 @@ impl<R: RangeRead> SidecarReader<R> {
             .unwrap_or_default();
 
         let mut stats = Stats::default();
-        let mut read = |src: &mut R, o: u64, l: u64| -> Result<Vec<u8>> {
-            stats.requests += 1;
-            stats.bytes += l;
-            src.read_range(o, l)
-        };
-        let first = read(&mut src, 0, 12)?;
-        if first[..8] != MAGIC {
+        let mut prefix = src.read_range(0, OPEN_PREFIX)?;
+        stats.requests += 1;
+        stats.rounds += 1;
+        stats.bytes += prefix.len() as u64;
+        if prefix.len() < 12 || prefix[..8] != MAGIC {
             return fail("missing or unsupported sidecar magic bytes");
         }
         let dsize = u64::from(u32::from_le_bytes([
-            first[8], first[9], first[10], first[11],
+            prefix[8], prefix[9], prefix[10], prefix[11],
         ]));
         if !(8..=MAX_DIRECTORY).contains(&dsize) {
             return fail("illegal directory size");
         }
-        let dir_buf = read(&mut src, 8, 4 + dsize)?;
-        let dir = size_prefixed_root_as_directory(&dir_buf)?;
+        let need = 12 + dsize;
+        if (prefix.len() as u64) < need {
+            let more = src.read_range(prefix.len() as u64, need - prefix.len() as u64)?;
+            stats.requests += 1;
+            stats.rounds += 1;
+            stats.bytes += more.len() as u64;
+            prefix.extend(more);
+            if (prefix.len() as u64) < need {
+                return fail("truncated directory");
+            }
+        }
+        let dir = size_prefixed_root_as_directory(&prefix[8..need as usize])?;
 
         let hash = Sha256::digest(&head);
         if dir.data_size() != data_size || dir.header_sha256().bytes() != hash.as_slice() {
@@ -129,11 +153,14 @@ impl<R: RangeRead> SidecarReader<R> {
             if i.root_offset()
                 .checked_add(i.root_length())
                 .is_none_or(|e| e > i.length())
+                || i.upper_length() > i.length()
                 || (i.height() == 0) != (i.length() == 0)
             {
                 return fail("index root outside the index blob");
             }
             indexes.push(Idx {
+                pos: indexes.len(),
+                upper_length: i.upper_length(),
                 type_: t,
                 column,
                 kind,
@@ -145,8 +172,11 @@ impl<R: RangeRead> SidecarReader<R> {
             });
         }
         let data_sha256 = dir.data_sha256().bytes().to_vec();
+        let upper = vec![None; indexes.len()];
         Ok(Self {
             src,
+            prefix,
+            upper,
             blob_start: 12 + dsize,
             data_sha256,
             indexes,
@@ -195,40 +225,146 @@ impl<R: RangeRead> SidecarReader<R> {
             .cloned()
     }
 
-    fn read(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.stats.requests += 1;
-        self.stats.bytes += len;
-        self.src.read_range(self.blob_start + offset, len)
-    }
-
-    fn point_entry(&mut self, idx: &Idx, key: &[u8]) -> Result<Option<LeafEntry>> {
-        if idx.height == 0 {
-            return Ok(None);
-        }
-        let mut page = self.read(idx.offset + idx.root_offset, idx.root_length)?;
-        for level in 1..=idx.height {
-            if level == idx.height {
-                let entries = parse_leaf(&page, idx.kind, idx.length)?;
-                let pos = entries.binary_search_by(|e| cmp_keys(idx.kind, &e.key, key));
-                return Ok(pos.ok().and_then(|i| entries.into_iter().nth(i)));
-            }
-            let children = parse_internal(&page, idx.kind, idx.length)?;
-            let Some(i) = last_le(&children, idx.kind, key) else {
-                return Ok(None);
+    /// Read ranges relative to the blob start, as one batch. Ranges inside the open prefix
+    /// cost nothing.
+    fn read_many(&mut self, ranges: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        let mut out: Vec<Vec<u8>> = vec![Vec::new(); ranges.len()];
+        let mut fetch = Vec::new();
+        let mut slot = Vec::new();
+        for (i, &(o, l)) in ranges.iter().enumerate() {
+            let Some(a) = self.blob_start.checked_add(o) else {
+                return fail("offset overflow");
             };
-            page = self.read(idx.offset + children[i].offset, children[i].length)?;
-        }
-        Ok(None)
-    }
-
-    fn entry_offsets(&mut self, idx: &Idx, e: &LeafEntry) -> Result<Vec<u64>> {
-        match e.loc {
-            Loc::Inline(o) => Ok(vec![o]),
-            Loc::List { offset, length } => {
-                let b = self.read(idx.offset + offset, length)?;
-                decode_list(&b, e.count)
+            let Some(end) = a.checked_add(l) else {
+                return fail("offset overflow");
+            };
+            if l > MAX_READ {
+                return fail("range read too large");
+            }
+            if end <= self.prefix.len() as u64 {
+                out[i] = self.prefix[a as usize..end as usize].to_vec();
+            } else {
+                fetch.push((a, l));
+                slot.push(i);
             }
         }
+        if !fetch.is_empty() {
+            let got = self.src.read_ranges(&fetch)?;
+            if got.len() != fetch.len() {
+                return fail("source returned the wrong number of ranges");
+            }
+            self.stats.rounds += 1;
+            for ((g, &(_, l)), &i) in got.into_iter().zip(&fetch).zip(&slot) {
+                if g.len() as u64 != l {
+                    return fail("short read from the sidecar source");
+                }
+                self.stats.requests += 1;
+                self.stats.bytes += l;
+                out[i] = g;
+            }
+        }
+        Ok(out)
+    }
+
+    fn read(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        Ok(self.read_many(&[(offset, len)])?.remove(0))
+    }
+
+    /// Pages of an index as `(offset, length)` within its blob, as one batch. The internal
+    /// pages are fetched once, with one request, and then served from memory.
+    fn pages(&mut self, idx: &Idx, pages: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        let cacheable = idx.upper_length > 0 && idx.upper_length <= UPPER_CACHE_MAX;
+        let inside = |o: u64, l: u64| o.checked_add(l).is_some_and(|e| e <= idx.upper_length);
+        if cacheable && self.upper[idx.pos].is_none() && pages.iter().any(|&(o, l)| inside(o, l)) {
+            let u = self.read(idx.offset, idx.upper_length)?;
+            self.upper[idx.pos] = Some(u);
+        }
+        let mut out = vec![Vec::new(); pages.len()];
+        let mut fetch = Vec::new();
+        let mut slot = Vec::new();
+        for (i, &(o, l)) in pages.iter().enumerate() {
+            match &self.upper[idx.pos] {
+                Some(u) if inside(o, l) => out[i] = u[o as usize..(o + l) as usize].to_vec(),
+                _ => {
+                    fetch.push((idx.offset.saturating_add(o), l));
+                    slot.push(i);
+                }
+            }
+        }
+        for (g, i) in self.read_many(&fetch)?.into_iter().zip(slot) {
+            out[i] = g;
+        }
+        Ok(out)
+    }
+
+    /// Leaf entries for several keys, descending all keys together: one batch per level.
+    fn point_entries(&mut self, idx: &Idx, keys: &[Vec<u8>]) -> Result<Vec<Option<LeafEntry>>> {
+        let mut out: Vec<Option<LeafEntry>> = vec![None; keys.len()];
+        if idx.height == 0 {
+            return Ok(out);
+        }
+        let mut cur: Vec<Option<(u64, u64)>> =
+            vec![Some((idx.root_offset, idx.root_length)); keys.len()];
+        for level in 1..=idx.height {
+            let mut pages: Vec<(u64, u64)> = cur.iter().flatten().copied().collect();
+            pages.sort_unstable();
+            pages.dedup();
+            if pages.is_empty() {
+                break;
+            }
+            let bufs = self.pages(idx, &pages)?;
+            if level == idx.height {
+                let parsed = bufs
+                    .iter()
+                    .map(|b| parse_leaf(b, idx.kind, idx.length))
+                    .collect::<Result<Vec<Vec<LeafEntry>>>>()?;
+                for (k, c) in cur.iter().enumerate() {
+                    let Some(Ok(n)) = c.map(|p| pages.binary_search(&p)) else {
+                        continue;
+                    };
+                    let entries = &parsed[n];
+                    if let Ok(i) =
+                        entries.binary_search_by(|e| cmp_keys(idx.kind, &e.key, &keys[k]))
+                    {
+                        out[k] = Some(entries[i].clone());
+                    }
+                }
+            } else {
+                let parsed = bufs
+                    .iter()
+                    .map(|b| parse_internal(b, idx.kind, idx.length))
+                    .collect::<Result<Vec<Vec<ChildEntry>>>>()?;
+                for (k, c) in cur.iter_mut().enumerate() {
+                    let Some(Ok(n)) = c.map(|p| pages.binary_search(&p)) else {
+                        *c = None;
+                        continue;
+                    };
+                    *c = last_le(&parsed[n], idx.kind, &keys[k])
+                        .map(|i| (parsed[n][i].offset, parsed[n][i].length));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Feature offsets of several entries, with all posting lists fetched as one batch.
+    fn entry_lists(&mut self, idx: &Idx, entries: &[LeafEntry]) -> Result<Vec<Vec<u64>>> {
+        let mut out: Vec<Vec<u64>> = vec![Vec::new(); entries.len()];
+        let mut ranges = Vec::new();
+        let mut slot = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            match e.loc {
+                Loc::Inline(o) => out[i] = vec![o],
+                Loc::List { offset, length } => {
+                    ranges.push((idx.offset.saturating_add(offset), length));
+                    slot.push(i);
+                }
+            }
+        }
+        for (b, i) in self.read_many(&ranges)?.into_iter().zip(slot) {
+            out[i] = decode_list(&b, entries[i].count)?;
+        }
+        Ok(out)
     }
 
     /// Feature offsets of all features whose column equals `value`, ascending.
@@ -237,8 +373,8 @@ impl<R: RangeRead> SidecarReader<R> {
             return fail(format!("no B-tree index on {column:?}"));
         };
         let key = key_from_query(idx.kind, value)?;
-        match self.point_entry(&idx, &key)? {
-            Some(e) => self.entry_offsets(&idx, &e),
+        match self.point_entries(&idx, &[key])?.remove(0) {
+            Some(e) => Ok(self.entry_lists(&idx, &[e])?.remove(0)),
             None => Ok(Vec::new()),
         }
     }
@@ -298,7 +434,7 @@ impl<R: RangeRead> SidecarReader<R> {
         hi: &Bound<Vec<u8>>,
         out: &mut Vec<LeafEntry>,
     ) -> Result<()> {
-        let page = self.read(idx.offset + off, len)?;
+        let page = self.pages(idx, &[(off, len)])?.remove(0);
         if level == idx.height {
             return push_leaf(idx, &page, lo, hi, out);
         }
@@ -324,7 +460,7 @@ impl<R: RangeRead> SidecarReader<R> {
         if level + 1 == idx.height && contiguous {
             // Consecutive leaf pages: one request.
             let total: u64 = sel.iter().map(|c| c.length).sum();
-            let span = self.read(idx.offset + sel[0].offset, total)?;
+            let span = self.read(idx.offset.saturating_add(sel[0].offset), total)?;
             let mut at = 0usize;
             for c in sel {
                 let end = at + c.length as usize;
@@ -347,6 +483,7 @@ impl<R: RangeRead> SidecarReader<R> {
         out: &mut Vec<u64>,
     ) -> Result<()> {
         lists.sort_unstable();
+        let mut spans = Vec::new();
         let mut i = 0;
         while i < lists.len() {
             let start = lists[i].0;
@@ -356,12 +493,18 @@ impl<R: RangeRead> SidecarReader<R> {
                 end = end.max(lists[j].0 + lists[j].1);
                 j += 1;
             }
-            let span = self.read(idx.offset + start, end - start)?;
+            spans.push((i, j, start, end));
+            i = j;
+        }
+        let ranges: Vec<(u64, u64)> = spans
+            .iter()
+            .map(|&(_, _, s, e)| (idx.offset.saturating_add(s), e - s))
+            .collect();
+        for (buf, &(i, j, start, _)) in self.read_many(&ranges)?.iter().zip(&spans) {
             for l in &lists[i..j] {
                 let a = (l.0 - start) as usize;
-                out.extend(decode_list(&span[a..a + l.1 as usize], l.2)?);
+                out.extend(decode_list(&buf[a..a + l.1 as usize], l.2)?);
             }
-            i = j;
         }
         Ok(())
     }
@@ -369,6 +512,9 @@ impl<R: RangeRead> SidecarReader<R> {
     /// Candidate feature offsets for a substring query on a String column with a trigram
     /// index, ascending. Candidates must be checked against the real predicate. Returns
     /// `None` if the pattern has fewer than 3 code points, so the index cannot be used.
+    ///
+    /// All trigrams are looked up together, one batch per tree level. Posting lists are then
+    /// fetched rarest first, one list and then batches of a few, until few candidates remain.
     pub fn substring(&mut self, column: &str, pattern: &str) -> Result<Option<Vec<u64>>> {
         let Some(idx) = self.find(column, IndexType::Trigram) else {
             return fail(format!("no trigram index on {column:?}"));
@@ -377,27 +523,31 @@ impl<R: RangeRead> SidecarReader<R> {
         if folded.chars().count() < 3 {
             return Ok(None);
         }
+        let grams = trigrams(&folded);
         let mut entries = Vec::new();
-        for g in trigrams(&folded) {
-            match self.point_entry(&idx, &g)? {
+        for found in self.point_entries(&idx, &grams)? {
+            match found {
                 Some(e) => entries.push(e),
                 None => return Ok(Some(Vec::new())),
             }
         }
         entries.sort_by_key(|e| e.count);
         let mut cand: Option<Vec<u64>> = None;
-        for e in &entries {
+        let mut next = 0;
+        while next < entries.len() {
             if cand.as_ref().is_some_and(|c| c.len() <= SKIP_BELOW) {
                 break;
             }
-            let list = self.entry_offsets(&idx, e)?;
-            let next = match cand {
-                None => list,
-                Some(c) => intersect(&c, &list),
-            };
-            let empty = next.is_empty();
-            cand = Some(next);
-            if empty {
+            let take = if cand.is_none() { 1 } else { LIST_BATCH };
+            let end = (next + take).min(entries.len());
+            for list in self.entry_lists(&idx, &entries[next..end])? {
+                cand = Some(match cand {
+                    None => list,
+                    Some(c) => intersect(&c, &list),
+                });
+            }
+            next = end;
+            if cand.as_ref().is_some_and(Vec::is_empty) {
                 break;
             }
         }

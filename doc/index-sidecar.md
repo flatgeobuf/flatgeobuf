@@ -41,6 +41,7 @@ table Index {
   root_offset: ulong;           // Root page position in bytes from the blob start
   root_length: ulong;           // Root page size in bytes
   height: ubyte;                // Number of page levels from root to leaf
+  upper_length: ulong;          // Combined size of all internal pages, see section 7
 }
 
 table Directory {
@@ -82,8 +83,12 @@ spatial index is not required.
 
 Both index types use the same static tree.
 
-- Leaf pages are written first, contiguous and in key order. Each internal level
-  follows, ending with the root.
+- Pages are written root first: the root page, then each internal level from the
+  top down, then the leaf pages, then the posting lists. Pages of one level are
+  contiguous and in key order. `root_offset` is therefore 0 in this version, but
+  readers MUST use the field.
+- `upper_length` is the combined size of all internal pages, which together form
+  the first `upper_length` bytes of the blob. It is 0 if the root is a leaf.
 - A page is `u32 n` followed by `n` entries. `n` is at least 1.
 - The target page size is 8 KiB. An entry larger than the target is allowed.
   Internal pages MUST hold at least 2 entries, except the last page of a level.
@@ -92,7 +97,8 @@ Both index types use the same static tree.
 - Pages do not record their type. A page at level `height`, counting the root as
   level 1, is a leaf; pages above it are internal. With `height` = 1 the root is a
   leaf.
-- An empty index has no pages: `height`, `root_offset` and `root_length` are 0.
+- An empty index has no pages: `height`, `root_offset`, `root_length` and
+  `upper_length` are 0.
 
 Entry: `varint key_length`, key bytes, value.
 
@@ -103,7 +109,7 @@ Entry: `varint key_length`, key bytes, value.
 
 A posting list holds `count` feature offsets in ascending order: the first as a
 varint, each following one as a varint difference (> 0) from the previous one.
-Posting lists are stored after the root page.
+Posting lists are stored after the leaf pages.
 
 A range scan locates the first and last leaf page. The bytes between them are
 consecutive pages and can be read in one request.
@@ -111,21 +117,41 @@ consecutive pages and can be read in one request.
 ### Example (informative)
 
 A unique B-tree on an `Int` column `parcel_id`, with `height` = 2,
-`root_offset` = 24000 and `root_length` = 60. Sizes are illustrative.
+`root_offset` = 0, `root_length` = 60 and `upper_length` = 60. Sizes are
+illustrative.
 
 | Blob position | Page   | Content |
 |---------------|--------|---------|
-| 0             | leaf 1 | keys 1000-1999 |
-| 8000          | leaf 2 | keys 2000-2999 |
-| 16000         | leaf 3 | keys 3000-3999 |
-| 24000         | root   | (1000 -> 0, 8000), (2000 -> 8000, 8000), (3000 -> 16000, 8000) |
+| 0             | root   | (1000 -> 60, 8000), (2000 -> 8060, 8000), (3000 -> 16060, 8000) |
+| 60            | leaf 1 | keys 1000-1999 |
+| 8060          | leaf 2 | keys 2000-2999 |
+| 16060         | leaf 3 | keys 3000-3999 |
 
 Lookup of `parcel_id` = 2345:
 
-1. Read 60 bytes at blob position 24000. This is level 1 of 2, so an internal page.
-2. The last key not above 2345 is 2000. Read 8000 bytes at blob position 8000.
+1. Read the first 60 bytes of the blob. This is level 1 of 2, so an internal page.
+2. The last key not above 2345 is 2000. Read 8000 bytes at blob position 8060.
 3. This is level 2 of 2, so a leaf. The entry for 2345 holds the feature offset.
 4. Read the feature from the data file.
+
+A reader that keeps the internal pages in memory skips step 1 for later lookups.
+
+### Reading strategy (informative)
+
+- **Opening.** A reader SHOULD request the first 4096 bytes of the sidecar (a
+  source returns fewer bytes only at the end of the file). When the directory is
+  small this is the only request, and it also delivers the start of the first
+  blob, which is the root page of the first index. If the directory is larger, one
+  more request completes it.
+- **Internal pages.** Because they are the first `upper_length` bytes of the
+  blob, one request fetches all of them. Readers SHOULD keep them in memory across
+  queries, so that a repeated B-tree lookup needs one sidecar request (the leaf)
+  plus the feature read. If `upper_length` is large, a reader MAY instead fetch
+  and keep individual pages.
+- **Parallel requests.** Requests that do not depend on each other MAY be issued
+  together. A multi-key query, such as the trigram lookups of a substring query,
+  can descend all keys level by level with one batch of requests per level, and
+  fetch the posting lists it needs in one batch.
 
 ## 8. B-tree keys
 
@@ -158,7 +184,8 @@ Query for a substring:
 
 1. Normalize the pattern. If it has fewer than 3 code points, the index cannot
    be used.
-2. Look up its trigrams. A missing trigram means there is no match.
+2. Look up its trigrams, which can be done together (see the reading strategy in
+   section 7). A missing trigram means there is no match.
 3. Intersect posting lists, preferably starting with the lowest `count`. A reader
    MAY skip lists.
 4. Read each candidate feature and evaluate the actual predicate.

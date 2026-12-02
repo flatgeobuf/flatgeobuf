@@ -14,6 +14,7 @@ table Index {
   root_offset: ulong;           // Root page position in bytes from the blob start
   root_length: ulong;           // Root page size in bytes
   height: ubyte;                // Number of page levels from root to leaf
+  upper_length: ulong;          // Combined size of all internal pages, see section 7
 }
 
 table Directory {
