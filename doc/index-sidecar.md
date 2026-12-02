@@ -46,7 +46,8 @@ table Index {
 
 table Directory {
   data_size: ulong;                   // Size of the data file in bytes
-  header_sha256: [ubyte] (required);  // SHA-256, see section 4
+  header_sha256: [ubyte] (required);  // SHA-256 of magic bytes and header
+  data_sha256: [ubyte] (required);    // SHA-256 of the whole data file
   indexes: [Index] (required);
 }
 
@@ -56,11 +57,13 @@ root_type Directory;
 ## 4. Binding to the data file
 
 `header_sha256` covers the data file from byte 0 to the end of the header (magic
-bytes, header size prefix and header).
+bytes, header size prefix and header). `data_sha256` covers the whole data file.
 
 A reader MUST NOT use the sidecar if `data_size` or `header_sha256` differs from
-the data file. This check does not detect a rewrite that keeps both. Publishers
-MUST regenerate or remove the sidecar whenever the data file changes.
+the data file. A reader MAY also verify `data_sha256`, and MUST NOT use the
+sidecar if that verification fails. A reader that does not verify it cannot
+detect a rewrite that keeps both `data_size` and the header. Publishers MUST
+regenerate or remove the sidecar whenever the data file changes.
 
 ## 5. Columns
 
