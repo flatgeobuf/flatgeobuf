@@ -2,6 +2,11 @@
 
 ## [7.0.0] - Unreleased
 
+- [rust] Upgrade to flatbuffers 25.12.19 (runtime and generated code). The generated code is now
+  produced unmodified by `flatc` 25.12.19, and the hand-applied lifetime fixes are no longer needed.
+  Files written by this version are byte-identical to those written by the previous version.
+  The other FGB clients are not upgraded together with this.
+
 - [rust] **Breaking:** Adopt the async parts of [`http-range-client`](https://github.com/pka/http-range-client)
   into the crate as `flatgeobuf::http_range_client` (behind the `http` feature), and drop the dependency.
   The types are no longer the ones from the `http-range-client` crate, so code that implements

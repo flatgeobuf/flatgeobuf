@@ -106,8 +106,7 @@
 extern crate log;
 
 mod error;
-// flatc 24.12.23 does not emit inner `unsafe` blocks in `unsafe fn` bodies (edition 2024 lint).
-#[allow(unused_imports, non_snake_case, unsafe_op_in_unsafe_fn, clippy::all)]
+#[allow(unused_imports, non_snake_case, clippy::all)]
 #[rustfmt::skip]
 mod feature_generated;
 mod feature_writer;
@@ -115,8 +114,7 @@ mod file_reader;
 mod file_writer;
 mod geo_trait_impl;
 mod geometry_reader;
-// flatc 24.12.23 does not emit inner `unsafe` blocks in `unsafe fn` bodies (edition 2024 lint).
-#[allow(unused_imports, non_snake_case, unsafe_op_in_unsafe_fn, clippy::all)]
+#[allow(unused_imports, non_snake_case, clippy::all)]
 #[rustfmt::skip]
 mod header_generated;
 #[cfg(feature = "http")]
