@@ -14,7 +14,8 @@ interface FeatureWithId {
 }
 
 export interface RangeClient {
-    getRange(begin: number, length: number, purpose: string): Promise<ArrayBuffer>;
+    /** requiredLength excludes optional prefetch bytes at the end of the requested range. */
+    getRange(begin: number, length: number, purpose: string, requiredLength?: number): Promise<ArrayBuffer>;
 }
 
 export class HttpReader {
@@ -287,7 +288,7 @@ class BufferedHttpRangeClient {
 
         this.bytesEverFetched += lengthToFetch;
         console.debug(`requesting for new Range: ${start}-${start + lengthToFetch - 1}`);
-        this.buffer = await this.httpClient.getRange(start, lengthToFetch, purpose);
+        this.buffer = await this.httpClient.getRange(start, lengthToFetch, purpose, length);
         this.head = start;
 
         return this.buffer.slice(0, length);
@@ -316,7 +317,7 @@ export class HttpRangeClient {
         this.headers = headers;
     }
 
-    async getRange(begin: number, length: number, purpose: string): Promise<ArrayBuffer> {
+    async getRange(begin: number, length: number, purpose: string, requiredLength = length): Promise<ArrayBuffer> {
         this.requestsEverMade += 1;
         this.bytesEverRequested += length;
 
@@ -357,6 +358,11 @@ export class HttpRangeClient {
         if (this.nocache) headers.set('Cache-Control', 'no-cache, no-store');
 
         const response = await fetch(this.url, { headers });
+        // Some servers reject the entire range if the prefetched tail extends past EOF.
+        if (response.status === 416 && requiredLength > 0 && requiredLength < length) {
+            await response.body?.cancel();
+            return this.getRange(begin, requiredLength, purpose);
+        }
         if (!response.ok) throw new Error(`HTTP request failed: ${response.status} ${response.statusText}`);
         const arrayBuffer = await response.arrayBuffer();
         return arrayBuffer;
