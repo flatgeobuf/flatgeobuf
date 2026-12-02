@@ -122,6 +122,8 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-
       - name: Tests
         run: cd src/rust && cargo test
+      - name: Tests with the experimental index-sidecar feature
+        run: cd src/rust && cargo test --features index-sidecar
       - name: Check wasm build
         run: cd src/rust && cargo check --target wasm32-unknown-unknown
 
@@ -163,6 +165,7 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - run: cd src/rust && cargo test
+      - run: cd src/rust && cargo test --features index-sidecar
 
   # fgbutil is not part of the main crate's workspace; make sure it keeps building.
   build-rust-fgbutil:
