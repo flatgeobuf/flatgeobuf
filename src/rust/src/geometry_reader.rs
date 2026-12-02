@@ -1,7 +1,7 @@
 use crate::feature_generated::*;
 use crate::header_generated::*;
-use geozero::error::{GeozeroError, Result};
 use geozero::GeomProcessor;
+use geozero::error::{GeozeroError, Result};
 
 /// Read FlatGeobuf geometry
 // See https://worace.works/2022/03/12/flatgeobuf-implementers-guide/
@@ -196,7 +196,7 @@ fn read_geometry_n<P: GeomProcessor>(
         _ => {
             return Err(GeozeroError::Geometry(format!(
                 "Unknown geometry type {geometry_type:?}"
-            )))
+            )));
         }
     }
     Ok(())
@@ -245,7 +245,11 @@ fn read_coords<P: GeomProcessor>(
     let xy = geometry.xy().ok_or(GeozeroError::Coord)?;
     // `length` is file-controlled through `ends` (a single-part geometry passes `xy.len()`),
     // so bound the window before indexing: an odd length has no y for its last x.
-    if offset % 2 != 0 || length % 2 != 0 || offset > xy.len() || length > xy.len() - offset {
+    if !offset.is_multiple_of(2)
+        || !length.is_multiple_of(2)
+        || offset > xy.len()
+        || length > xy.len() - offset
+    {
         return Err(GeozeroError::Geometry(
             "FlatGeobuf geometry coordinate range exceeds the xy array".to_string(),
         ));
@@ -416,7 +420,7 @@ fn read_curve<P: GeomProcessor>(
             _ => {
                 return Err(GeozeroError::Geometry(format!(
                     "Unexpected geometry type in curve: {geometry_type:?}"
-                )))
+                )));
             }
         }
     }

@@ -1,9 +1,9 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flatgeobuf::*;
-use geozero::geojson::read_geojson_fc;
-use geozero::geojson::GeoJsonWriter;
 use geozero::FeatureProcessor;
 use geozero::GeozeroDatasource;
+use geozero::geojson::GeoJsonWriter;
+use geozero::geojson::read_geojson_fc;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 

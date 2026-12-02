@@ -11,7 +11,6 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::cmp::min;
 use std::collections::VecDeque;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::mem::size_of;
 use std::ops::Range;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -668,7 +667,9 @@ impl PackedRTree {
         Self::validate_num_items(num_items)?;
         let level_bounds = PackedRTree::generate_level_bounds(num_items, branching_factor);
         let feature_begin = index_begin + PackedRTree::index_size(num_items, branching_factor);
-        debug!("http_stream_search - index_begin: {index_begin}, feature_begin: {feature_begin} num_items: {num_items}, branching_factor: {branching_factor}, level_bounds: {level_bounds:?}, GPS bounds:[({min_x}, {min_y}), ({max_x},{max_y})]");
+        debug!(
+            "http_stream_search - index_begin: {index_begin}, feature_begin: {feature_begin} num_items: {num_items}, branching_factor: {branching_factor}, level_bounds: {level_bounds:?}, GPS bounds:[({min_x}, {min_y}), ({max_x},{max_y})]"
+        );
 
         #[derive(Debug, PartialEq, Eq)]
         struct NodeRange {
@@ -733,7 +734,9 @@ impl PackedRTree {
                     };
 
                     if tail.level != children_level {
-                        debug!("Adding new request for new level: {children_range:?} (existing queue tail: {tail:?})");
+                        debug!(
+                            "Adding new request for new level: {children_range:?} (existing queue tail: {tail:?})"
+                        );
                         queue.push_back(children_range);
                         continue;
                     }
@@ -760,13 +763,18 @@ impl PackedRTree {
                         }
                     };
                     if wasted_bytes > combine_request_threshold {
-                        debug!("Adding new request for: {children_range:?} rather than merging with distant NodeRange: {tail:?} (would waste {wasted_bytes} bytes)");
+                        debug!(
+                            "Adding new request for: {children_range:?} rather than merging with distant NodeRange: {tail:?} (would waste {wasted_bytes} bytes)"
+                        );
                         queue.push_back(children_range);
                         continue;
                     }
 
                     // Merge the ranges to avoid an extra request
-                    debug!("Extending existing request {tail:?} with nearby children: {:?} (wastes {wasted_bytes} bytes)", children_range.nodes);
+                    debug!(
+                        "Extending existing request {tail:?} with nearby children: {:?} (wastes {wasted_bytes} bytes)",
+                        children_range.nodes
+                    );
                     tail.nodes.end = children_range.nodes.end;
                 }
             }

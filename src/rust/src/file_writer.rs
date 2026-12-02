@@ -1,7 +1,7 @@
 use crate::error::Result;
 use crate::feature_writer::FeatureWriter;
 use crate::header_generated::{ColumnType, Crs, CrsArgs, GeometryType};
-use crate::packed_r_tree::{calc_extent, hilbert_sort, NodeItem, PackedRTree};
+use crate::packed_r_tree::{NodeItem, PackedRTree, calc_extent, hilbert_sort};
 use crate::{Column, ColumnArgs, Header, HeaderArgs, MAGIC_BYTES};
 use flatbuffers::FlatBufferBuilder;
 use geozero::CoordDimensions;
@@ -380,12 +380,12 @@ mod staging {
 }
 
 mod geozero_api {
-    use crate::feature_writer::{prop_type, FeatureWriter};
     use crate::FgbWriter;
+    use crate::feature_writer::{FeatureWriter, prop_type};
     use geozero::error::GeozeroError;
     use geozero::{
-        error::Result, ColumnValue, FeatureProcessor, GeomProcessor, GeozeroDatasource,
-        GeozeroGeometry, PropertyProcessor,
+        ColumnValue, FeatureProcessor, GeomProcessor, GeozeroDatasource, GeozeroGeometry,
+        PropertyProcessor, error::Result,
     };
 
     impl FgbWriter<'_> {
@@ -446,8 +446,8 @@ mod geozero_api {
             if i >= self.columns.len() {
                 if i == self.columns.len() {
                     info!(
-                    "Undefined property index {i}, column: `{colname}` - adding column declaration"
-                );
+                        "Undefined property index {i}, column: `{colname}` - adding column declaration"
+                    );
                     self.add_column(colname, prop_type(colval), |_, _| {});
                 } else {
                     info!("Undefined property index {i}, column: `{colname}` - skipping");

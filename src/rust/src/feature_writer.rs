@@ -477,9 +477,9 @@ impl FeatureProcessor for FeatureWriter<'_> {}
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::header_generated::*;
     use crate::FgbFeature;
-    use geozero::geojson::{read_geojson_geom, GeoJson, GeoJsonWriter};
+    use crate::header_generated::*;
+    use geozero::geojson::{GeoJson, GeoJsonWriter, read_geojson_geom};
     use geozero::{FeatureAccess, GeozeroDatasource};
 
     fn header(geometry_type: GeometryType) -> Vec<u8> {
@@ -534,10 +534,11 @@ mod test {
             feature_buf: fgb_writer.finish_to_feature(),
         };
         let mut json_writer = GeoJsonWriter::with_dims(&mut out, dims);
-        dbg!(f
-            .geometry()
-            .unwrap()
-            .process(&mut json_writer, geometry_type))
+        dbg!(
+            f.geometry()
+                .unwrap()
+                .process(&mut json_writer, geometry_type)
+        )
         .unwrap();
         out
     }
