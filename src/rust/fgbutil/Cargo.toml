@@ -10,4 +10,4 @@ edition = "2021"
 [dependencies]
 clap = { version = "4.3.21", features = ["derive"] }
 flatgeobuf = { path = ".." }
-geozero = "0.10.0"
+geozero = "0.15.1"

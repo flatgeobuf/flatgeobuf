@@ -1,6 +1,5 @@
-use clap::{ArgEnum, Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use flatgeobuf::*;
-use geozero::error::Result;
 use geozero::geojson::read_geojson_fc;
 use geozero::geojson::GeoJsonWriter;
 use geozero::FeatureProcessor;
@@ -8,10 +7,12 @@ use geozero::GeozeroDatasource;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
 pub struct GeoJsonReaderStream<'a, R: Read>(pub &'a mut R);
 
 impl<'a, R: Read> GeozeroDatasource for GeoJsonReaderStream<'a, R> {
-    fn process<P: FeatureProcessor>(&mut self, processor: &mut P) -> Result<()> {
+    fn process<P: FeatureProcessor>(&mut self, processor: &mut P) -> geozero::error::Result<()> {
         read_geojson_fc(&mut self.0, processor)
     }
 }
@@ -39,7 +40,7 @@ struct Convert {
     input: Option<String>,
 
     /// Input format
-    #[clap(long, arg_enum, default_value_t = Format::Flatgeobuf)]
+    #[clap(long, value_enum, default_value_t = Format::Flatgeobuf)]
     inputformat: Format,
 
     /// Output path
@@ -47,7 +48,7 @@ struct Convert {
     output: Option<String>,
 
     /// Output format
-    #[clap(long, arg_enum, default_value_t = Format::Flatgeobuf)]
+    #[clap(long, value_enum, default_value_t = Format::Flatgeobuf)]
     outputformat: Format,
 
     /// Make output indexed
@@ -70,7 +71,7 @@ struct Info {
     dump: Option<usize>,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ArgEnum)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 enum Format {
     Flatgeobuf,
     Geojson,
