@@ -1,5 +1,16 @@
 # Changelog
 
+## [6.1.0] - 2026-12-02
+
+- [rust] Harden R-tree read path against untrusted `features_count` preallocation (#507)
+- [rust] Bound geometry part ends to the coordinate count (#542)
+- [rust] Bound property reads to the feature's properties (#544)
+- [rust] Reduce index writer memory use (#521)
+- [rust] Speed up `FgbWriter::write` (#546)
+- [rust] Hold features in memory on `wasm32-unknown-unknown` (#543)
+- [rust] Fix remaining clippy warnings (#535)
+- [rust] Upgrade deps
+
 ## [6.0.0] - 2025-12-28
 
 - [rust] bump geozero (#475)
