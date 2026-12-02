@@ -14,7 +14,7 @@ rust-version = "1.88.0"
 
 [features]
 default = ["http", "default-tls"]
-http = ["bytes", "reqwest", "async-trait"]
+http = ["bytes", "reqwest"]
 default-tls = ["reqwest?/default-tls"]
 
 [dependencies]
@@ -25,7 +25,6 @@ flatbuffers = "=24.12.23"
 byteorder = "1.5.1"
 geozero = { version = "0.15.1", default-features = false }
 geo-traits = "0.3"
-async-trait = { version = "0.1.92", optional = true }
 bytes = { version = "1.12.2", optional = true }
 log = "0.4.35"
 fallible-streaming-iterator = "0.1.9"

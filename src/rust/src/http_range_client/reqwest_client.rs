@@ -1,11 +1,8 @@
 use super::buffered_range_client::AsyncBufferedHttpRangeClient;
 use super::error::{HttpError, Result};
 use super::range_client::AsyncHttpRangeClient;
-use async_trait::async_trait;
 use bytes::Bytes;
 
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AsyncHttpRangeClient for reqwest::Client {
     async fn get_range(&self, url: &str, range: &str) -> Result<Bytes> {
         let response = self.get(url).header("Range", range).send().await?;

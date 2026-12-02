@@ -423,6 +423,23 @@ mod geozero_api {
 #[cfg(test)]
 mod tests {
     use crate::HttpFgbReader;
+    use crate::http_range_client::{AsyncBufferedHttpRangeClient, AsyncHttpRangeClient};
+
+    /// Downstream code spawns these futures on multi-threaded runtimes. This is a compile-time
+    /// check, generic over the client so that it can only rely on the bounds declared by
+    /// `AsyncHttpRangeClient` (a concrete client would make the compiler infer `Send` itself).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code)]
+    fn futures_are_send<T: AsyncHttpRangeClient + Send + Sync>(
+        client: AsyncBufferedHttpRangeClient<T>,
+    ) {
+        fn assert_send<F: Send>(_: F) {}
+        assert_send(async move {
+            let fgb = HttpFgbReader::new(client).await.unwrap();
+            let mut iter = fgb.select_bbox(0.0, 0.0, 1.0, 1.0).await.unwrap();
+            let _ = iter.next().await;
+        });
+    }
 
     #[tokio::test]
     async fn fgb_max_request_size() {

@@ -45,7 +45,6 @@ impl RequestStats {
     }
 }
 
-#[async_trait::async_trait]
 impl AsyncHttpRangeClient for MockHttpRangeClient {
     async fn get_range(&self, url: &str, range: &str) -> crate::http_range_client::Result<Bytes> {
         assert_eq!(url, self.path.to_str().unwrap());

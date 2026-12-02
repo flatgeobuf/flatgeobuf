@@ -136,7 +136,6 @@ impl<T: AsyncHttpRangeClient> AsyncBufferedHttpRangeClient<T> {
 mod tests {
     use super::*;
     use crate::http_range_client::HttpError;
-    use async_trait::async_trait;
     use bytes::Bytes;
     use std::sync::{Arc, Mutex};
 
@@ -170,8 +169,6 @@ mod tests {
         )
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
     impl AsyncHttpRangeClient for MemoryClient {
         async fn get_range(&self, url: &str, range: &str) -> Result<Bytes> {
             assert_eq!(url, URL);
