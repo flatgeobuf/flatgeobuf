@@ -2,8 +2,8 @@ use crate::feature_generated::*;
 use crate::header_generated::*;
 use crate::packed_r_tree::{self, PackedRTree};
 use crate::properties_reader::FgbFeature;
-use crate::{check_magic_bytes, FEATURE_MAX_BUFFER_SIZE, HEADER_MAX_BUFFER_SIZE};
 use crate::{Error, Result};
+use crate::{FEATURE_MAX_BUFFER_SIZE, HEADER_MAX_BUFFER_SIZE, check_magic_bytes};
 use fallible_streaming_iterator::FallibleStreamingIterator;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::marker::PhantomData;
@@ -415,8 +415,8 @@ mod geozero_api {
 
     mod inspect {
         use super::*;
-        use crate::packed_r_tree::PackedRTree;
         use crate::FgbReader;
+        use crate::packed_r_tree::PackedRTree;
 
         impl<R: Read> FgbReader<R> {
             /// Process R-Tree index for debugging purposes
@@ -507,11 +507,11 @@ impl<R: Read, S> FeatureIter<R, S> {
         if self.state == State::Finished {
             return true;
         }
-        if let Some(count) = self.count {
-            if self.feat_no >= count {
-                self.state = State::Finished;
-                return true;
-            }
+        if let Some(count) = self.count
+            && self.feat_no >= count
+        {
+            self.state = State::Finished;
+            return true;
         }
         false
     }

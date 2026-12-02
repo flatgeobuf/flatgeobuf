@@ -150,6 +150,29 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-
       - run: cd src/rust && cargo test --no-default-features
 
+  # Keeps `rust-version` in src/rust/Cargo.toml honest: build and test on exactly that version.
+  test-rust-msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Read rust-version
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' src/rust/Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - name: Setup Rust ${{ steps.msrv.outputs.version }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - run: cd src/rust && cargo test
+
+  # fgbutil is not part of the main crate's workspace; make sure it keeps building.
+  build-rust-fgbutil:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
+      - run: cd src/rust/fgbutil && cargo build
+
   rust-semver-checks:
     runs-on: ubuntu-latest
     steps:

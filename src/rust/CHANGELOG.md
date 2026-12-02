@@ -1,5 +1,26 @@
 # Changelog
 
+## [7.0.0] - Unreleased
+
+- [rust] **Breaking:** Adopt the async parts of [`http-range-client`](https://github.com/pka/http-range-client)
+  into the crate as `flatgeobuf::http_range_client` (behind the `http` feature), and drop the dependency.
+  The types are no longer the ones from the `http-range-client` crate, so code that implements
+  `AsyncHttpRangeClient` or passes an `AsyncBufferedHttpRangeClient` to `HttpFgbReader::new`
+  needs to change `use http_range_client::...` to `use flatgeobuf::http_range_client::...`.
+  The blocking `HttpReader` / `SyncBufferedHttpRangeClient` / `ureq` APIs are not included.
+- [rust] **Breaking:** Upgrade to `reqwest` 0.13. `reqwest::Client` is part of the public API
+  (`HttpFgbReader<T = reqwest::Client>`), and the `default-tls` feature now uses `rustls`
+  instead of the platform TLS library (native-tls).
+- [rust] **Breaking:** Minimum supported Rust version is now 1.88 (it was declared as 1.85, but
+  the dependency tree already required 1.88), and the crate uses edition 2024.
+- [rust] **Breaking:** `AsyncHttpRangeClient` now uses native `async fn` in traits instead of the
+  `async-trait` macro, which is removed as a dependency. Implementations must remove their
+  `#[async_trait]` attribute and write plain `async fn`s (implementations using `#[async_trait]`
+  fail to compile with E0195). The returned futures must be `Send`, except on `wasm32`.
+- [rust] `HttpError` no longer depends on `thiserror`, and request logging no longer uses `read-logger`.
+  Range requests are logged with the `log` crate at `debug` level, and reads at `trace` level.
+- [rust] The crate now includes code licensed `MIT OR Apache-2.0` (see `src/http_range_client/`)
+
 ## [6.1.0] - 2026-12-02
 
 - [rust] Harden R-tree read path against untrusted `features_count` preallocation (#507)

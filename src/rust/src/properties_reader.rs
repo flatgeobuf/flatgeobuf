@@ -1,8 +1,8 @@
 use crate::feature_generated::*;
 use crate::header_generated::*;
 use byteorder::{ByteOrder, LittleEndian};
-use geozero::error::{GeozeroError, Result};
 use geozero::GeozeroGeometry;
+use geozero::error::{GeozeroError, Result};
 use geozero::{ColumnValue, GeomProcessor, PropertyProcessor};
 use std::str;
 
@@ -81,7 +81,7 @@ impl FgbFeature {
                 geom_type => {
                     return Err(crate::Error::UnsupportedGeometryType(format!(
                         "Unsupported geometry type in geo-traits: {geom_type:?}",
-                    )))
+                    )));
                 }
             };
             Ok(Some(result))

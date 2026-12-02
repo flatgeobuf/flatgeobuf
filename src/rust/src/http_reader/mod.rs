@@ -1,14 +1,14 @@
 use crate::feature_generated::*;
 use crate::header_generated::*;
-use crate::packed_r_tree::{HttpRange, HttpSearchResultItem, NodeItem, PackedRTree};
-use crate::properties_reader::FgbFeature;
-use crate::{check_magic_bytes, HEADER_MAX_BUFFER_SIZE};
-use crate::{Error, Result};
-use byteorder::{ByteOrder, LittleEndian};
-use bytes::{BufMut, Bytes, BytesMut};
-use http_range_client::{
+use crate::http_range_client::{
     AsyncBufferedHttpRangeClient, AsyncHttpRangeClient, BufferedHttpRangeClient,
 };
+use crate::packed_r_tree::{HttpRange, HttpSearchResultItem, NodeItem, PackedRTree};
+use crate::properties_reader::FgbFeature;
+use crate::{Error, Result};
+use crate::{HEADER_MAX_BUFFER_SIZE, check_magic_bytes};
+use byteorder::{ByteOrder, LittleEndian};
+use bytes::{BufMut, Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -75,7 +75,9 @@ impl<T: AsyncHttpRangeClient> HttpFgbReader<T> {
         let assumed_header_size = 2024;
         let min_req_size = assumed_header_size + prefetch_index_bytes;
         client.set_min_req_size(min_req_size);
-        debug!("fetching header. min_req_size: {min_req_size} (assumed_header_size: {assumed_header_size}, prefetched_index_bytes: {prefetch_index_bytes})");
+        debug!(
+            "fetching header. min_req_size: {min_req_size} (assumed_header_size: {assumed_header_size}, prefetched_index_bytes: {prefetch_index_bytes})"
+        );
 
         let bytes = client.get_range(0, 8).await?;
         if !check_magic_bytes(bytes) {
@@ -314,7 +316,10 @@ impl FeatureBatch {
             let previous_item = latest_batch.back().expect("we never push an empty batch");
 
             let HttpRange::Range(Range { end: prev_end, .. }) = previous_item else {
-                debug_assert!(false, "This shouldn't happen. Only the very last feature is expected to have an unknown length");
+                debug_assert!(
+                    false,
+                    "This shouldn't happen. Only the very last feature is expected to have an unknown length"
+                );
                 let mut new_batch = VecDeque::new();
                 new_batch.push_back(search_result_item.range);
                 batched_ranges.push(new_batch);
@@ -394,8 +399,8 @@ impl FeatureBatch {
 
 mod geozero_api {
     use crate::AsyncFeatureIter;
-    use geozero::{error::Result, FeatureAccess, FeatureProcessor};
-    use http_range_client::AsyncHttpRangeClient;
+    use crate::http_range_client::AsyncHttpRangeClient;
+    use geozero::{FeatureAccess, FeatureProcessor, error::Result};
 
     impl<T: AsyncHttpRangeClient> AsyncFeatureIter<T> {
         /// Read and process all selected features
@@ -418,6 +423,23 @@ mod geozero_api {
 #[cfg(test)]
 mod tests {
     use crate::HttpFgbReader;
+    use crate::http_range_client::{AsyncBufferedHttpRangeClient, AsyncHttpRangeClient};
+
+    /// Downstream code spawns these futures on multi-threaded runtimes. This is a compile-time
+    /// check, generic over the client so that it can only rely on the bounds declared by
+    /// `AsyncHttpRangeClient` (a concrete client would make the compiler infer `Send` itself).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code)]
+    fn futures_are_send<T: AsyncHttpRangeClient + Send + Sync>(
+        client: AsyncBufferedHttpRangeClient<T>,
+    ) {
+        fn assert_send<F: Send>(_: F) {}
+        assert_send(async move {
+            let fgb = HttpFgbReader::new(client).await.unwrap();
+            let mut iter = fgb.select_bbox(0.0, 0.0, 1.0, 1.0).await.unwrap();
+            let _ = iter.next().await;
+        });
+    }
 
     #[tokio::test]
     async fn fgb_max_request_size() {

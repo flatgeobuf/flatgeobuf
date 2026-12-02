@@ -1,11 +1,11 @@
 use crate::FgbWriter;
 use flatgeobuf::*;
-use geo_types::{line_string, LineString};
+use geo_types::{LineString, line_string};
 use geozero::geojson::{GeoJson, GeoJsonReader};
 use geozero::{ColumnValue, GeozeroDatasource, PropertyProcessor};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
-use tempfile::{tempfile, NamedTempFile};
+use tempfile::{NamedTempFile, tempfile};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
