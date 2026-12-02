@@ -9,7 +9,6 @@ use crate::error::{Error, Result};
 use crate::header_generated::{ColumnType, size_prefixed_root_as_header};
 use crate::{FEATURE_MAX_BUFFER_SIZE, HEADER_MAX_BUFFER_SIZE, check_magic_bytes};
 use flatbuffers::FlatBufferBuilder;
-use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -111,20 +110,7 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
     specs: &[IndexSpec],
     mut out: W,
 ) -> Result<()> {
-    // Pass 1: hash the whole file.
-    data.seek(SeekFrom::Start(0))?;
-    let mut full = Sha256::new();
-    let mut data_size = 0u64;
-    let mut buf = vec![0u8; 1 << 16];
-    loop {
-        let n = data.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        full.update(&buf[..n]);
-        data_size += n as u64;
-    }
-    let data_sha = full.finalize();
+    let data_size = data.seek(SeekFrom::End(0))?; // end of the features, not stored
 
     // Header.
     data.seek(SeekFrom::Start(0))?;
@@ -141,10 +127,6 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
     header_buf[..4].copy_from_slice(&head[8..]);
     data.read_exact(&mut header_buf[4..])?;
     let header = size_prefixed_root_as_header(&header_buf)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&head[..8]);
-    hasher.update(&header_buf);
-    let header_sha = hasher.finalize();
 
     let cols = header
         .columns()
@@ -186,7 +168,7 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
         });
     }
 
-    // Pass 2: features, starting after the optional spatial index.
+    // Features, starting after the optional spatial index.
     let count = header.features_count();
     let node_size = header.index_node_size();
     let index_size = if node_size > 0 && count > 0 {
@@ -302,14 +284,9 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
         blob_pos += length;
     }
     let indexes = fbb.create_vector(&idx_offsets);
-    let hs = fbb.create_vector(header_sha.as_slice());
-    let ds = fbb.create_vector(data_sha.as_slice());
     let dir = Directory::create(
         &mut fbb,
         &DirectoryArgs {
-            data_size,
-            header_sha256: Some(hs),
-            data_sha256: Some(ds),
             indexes: Some(indexes),
         },
     );

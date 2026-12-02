@@ -9,7 +9,6 @@ use crate::error::{Error, Result};
 use crate::header_generated::{ColumnType, size_prefixed_root_as_header};
 use crate::properties_reader::FgbFeature;
 use crate::{FEATURE_MAX_BUFFER_SIZE, HEADER_MAX_BUFFER_SIZE, check_magic_bytes};
-use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -57,7 +56,6 @@ pub struct SidecarReader<R: RangeRead> {
     prefix: Vec<u8>,
     upper: Vec<Option<Vec<u8>>>,
     blob_start: u64,
-    data_sha256: Vec<u8>,
     indexes: Vec<Idx>,
     stats: Stats,
 }
@@ -81,10 +79,12 @@ fn head_and_header<D: Read + Seek>(data: &mut D) -> Result<(Vec<u8>, u64)> {
 }
 
 impl<R: RangeRead> SidecarReader<R> {
-    /// Open a sidecar for the data file `data`. Fails if the sidecar does not belong to the
-    /// data file (size or header hash differ). Indexes of unknown kinds are skipped.
+    /// Open a sidecar for the data file `data`, whose header gives the column types.
+    ///
+    /// The sidecar cannot be checked against the data file: keeping the two files in step is
+    /// up to the caller. Indexes of unknown kinds are skipped.
     pub fn open<D: Read + Seek>(mut src: R, data: &mut D) -> Result<Self> {
-        let (head, data_size) = head_and_header(data)?;
+        let (head, _) = head_and_header(data)?;
         let header = size_prefixed_root_as_header(&head[8..])?;
         let types: Vec<(String, ColumnType)> = header
             .columns()
@@ -121,14 +121,6 @@ impl<R: RangeRead> SidecarReader<R> {
             }
         }
         let dir = size_prefixed_root_as_directory(&prefix[8..need as usize])?;
-
-        let hash = Sha256::digest(&head);
-        if dir.data_size() != data_size || dir.header_sha256().bytes() != hash.as_slice() {
-            return fail("sidecar does not match the data file");
-        }
-        if dir.data_sha256().len() != 32 {
-            return fail("invalid data_sha256");
-        }
 
         let mut indexes = Vec::new();
         for i in dir.indexes().iter() {
@@ -171,35 +163,15 @@ impl<R: RangeRead> SidecarReader<R> {
                 height: i.height(),
             });
         }
-        let data_sha256 = dir.data_sha256().bytes().to_vec();
         let upper = vec![None; indexes.len()];
         Ok(Self {
             src,
             prefix,
             upper,
             blob_start: 12 + dsize,
-            data_sha256,
             indexes,
             stats,
         })
-    }
-
-    /// Verify the SHA-256 of the whole data file. Reads the entire file.
-    pub fn verify_data_hash<D: Read + Seek>(&self, data: &mut D) -> Result<()> {
-        data.seek(SeekFrom::Start(0))?;
-        let mut h = Sha256::new();
-        let mut buf = vec![0u8; 1 << 16];
-        loop {
-            let n = data.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-        }
-        if h.finalize().as_slice() != self.data_sha256.as_slice() {
-            return fail("data file hash differs from the sidecar");
-        }
-        Ok(())
     }
 
     pub fn stats(&self) -> Stats {

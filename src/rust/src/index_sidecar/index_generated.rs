@@ -510,10 +510,7 @@ impl<'a> ::flatbuffers::Follow<'a> for Directory<'a> {
 }
 
 impl<'a> Directory<'a> {
-    pub const VT_DATA_SIZE: ::flatbuffers::VOffsetT = 4;
-    pub const VT_HEADER_SHA256: ::flatbuffers::VOffsetT = 6;
-    pub const VT_DATA_SHA256: ::flatbuffers::VOffsetT = 8;
-    pub const VT_INDEXES: ::flatbuffers::VOffsetT = 10;
+    pub const VT_INDEXES: ::flatbuffers::VOffsetT = 4;
 
     #[inline]
     pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -530,58 +527,12 @@ impl<'a> Directory<'a> {
         args: &'args DirectoryArgs<'args>,
     ) -> ::flatbuffers::WIPOffset<Directory<'bldr>> {
         let mut builder = DirectoryBuilder::new(_fbb);
-        builder.add_data_size(args.data_size);
         if let Some(x) = args.indexes {
             builder.add_indexes(x);
-        }
-        if let Some(x) = args.data_sha256 {
-            builder.add_data_sha256(x);
-        }
-        if let Some(x) = args.header_sha256 {
-            builder.add_header_sha256(x);
         }
         builder.finish()
     }
 
-    #[inline]
-    pub fn data_size(&self) -> u64 {
-        // Safety:
-        // Created from valid Table for this object
-        // which contains a valid value in this slot
-        unsafe {
-            self._tab
-                .get::<u64>(Directory::VT_DATA_SIZE, Some(0))
-                .unwrap()
-        }
-    }
-    #[inline]
-    pub fn header_sha256(&self) -> ::flatbuffers::Vector<'a, u8> {
-        // Safety:
-        // Created from valid Table for this object
-        // which contains a valid value in this slot
-        unsafe {
-            self._tab
-                .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
-                    Directory::VT_HEADER_SHA256,
-                    None,
-                )
-                .unwrap()
-        }
-    }
-    #[inline]
-    pub fn data_sha256(&self) -> ::flatbuffers::Vector<'a, u8> {
-        // Safety:
-        // Created from valid Table for this object
-        // which contains a valid value in this slot
-        unsafe {
-            self._tab
-                .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
-                    Directory::VT_DATA_SHA256,
-                    None,
-                )
-                .unwrap()
-        }
-    }
     #[inline]
     pub fn indexes(&self) -> ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Index<'a>>> {
         // Safety:
@@ -604,17 +555,6 @@ impl ::flatbuffers::Verifiable for Directory<'_> {
         pos: usize,
     ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
         v.visit_table(pos)?
-            .visit_field::<u64>("data_size", Self::VT_DATA_SIZE, false)?
-            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>(
-                "header_sha256",
-                Self::VT_HEADER_SHA256,
-                true,
-            )?
-            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>(
-                "data_sha256",
-                Self::VT_DATA_SHA256,
-                true,
-            )?
             .visit_field::<::flatbuffers::ForwardsUOffset<
                 ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<Index>>,
             >>("indexes", Self::VT_INDEXES, true)?
@@ -623,9 +563,6 @@ impl ::flatbuffers::Verifiable for Directory<'_> {
     }
 }
 pub struct DirectoryArgs<'a> {
-    pub data_size: u64,
-    pub header_sha256: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
-    pub data_sha256: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
     pub indexes: Option<
         ::flatbuffers::WIPOffset<
             ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Index<'a>>>,
@@ -636,10 +573,7 @@ impl<'a> Default for DirectoryArgs<'a> {
     #[inline]
     fn default() -> Self {
         DirectoryArgs {
-            data_size: 0,
-            header_sha256: None, // required field
-            data_sha256: None,   // required field
-            indexes: None,       // required field
+            indexes: None, // required field
         }
     }
 }
@@ -649,31 +583,6 @@ pub struct DirectoryBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
     start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
 }
 impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> DirectoryBuilder<'a, 'b, A> {
-    #[inline]
-    pub fn add_data_size(&mut self, data_size: u64) {
-        self.fbb_
-            .push_slot::<u64>(Directory::VT_DATA_SIZE, data_size, 0);
-    }
-    #[inline]
-    pub fn add_header_sha256(
-        &mut self,
-        header_sha256: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
-    ) {
-        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-            Directory::VT_HEADER_SHA256,
-            header_sha256,
-        );
-    }
-    #[inline]
-    pub fn add_data_sha256(
-        &mut self,
-        data_sha256: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
-    ) {
-        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-            Directory::VT_DATA_SHA256,
-            data_sha256,
-        );
-    }
     #[inline]
     pub fn add_indexes(
         &mut self,
@@ -697,10 +606,6 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> DirectoryBuilder<'a, 'b, A> {
     #[inline]
     pub fn finish(self) -> ::flatbuffers::WIPOffset<Directory<'a>> {
         let o = self.fbb_.end_table(self.start_);
-        self.fbb_
-            .required(o, Directory::VT_HEADER_SHA256, "header_sha256");
-        self.fbb_
-            .required(o, Directory::VT_DATA_SHA256, "data_sha256");
         self.fbb_.required(o, Directory::VT_INDEXES, "indexes");
         ::flatbuffers::WIPOffset::new(o.value())
     }
@@ -709,9 +614,6 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> DirectoryBuilder<'a, 'b, A> {
 impl ::core::fmt::Debug for Directory<'_> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         let mut ds = f.debug_struct("Directory");
-        ds.field("data_size", &self.data_size());
-        ds.field("header_sha256", &self.header_sha256());
-        ds.field("data_sha256", &self.data_sha256());
         ds.field("indexes", &self.indexes());
         ds.finish()
     }

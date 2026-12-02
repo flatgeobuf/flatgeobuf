@@ -18,9 +18,6 @@ table Index {
 }
 
 table Directory {
-  data_size: ulong;                   // Size of the data file in bytes
-  header_sha256: [ubyte] (required);  // SHA-256 of magic bytes and header
-  data_sha256: [ubyte] (required);    // SHA-256 of the whole data file
   indexes: [Index] (required);
 }
 

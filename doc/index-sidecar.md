@@ -45,9 +45,6 @@ table Index {
 }
 
 table Directory {
-  data_size: ulong;                   // Size of the data file in bytes
-  header_sha256: [ubyte] (required);  // SHA-256 of magic bytes and header
-  data_sha256: [ubyte] (required);    // SHA-256 of the whole data file
   indexes: [Index] (required);
 }
 
@@ -56,14 +53,16 @@ root_type Directory;
 
 ## 4. Binding to the data file
 
-`header_sha256` covers the data file from byte 0 to the end of the header (magic
-bytes, header size prefix and header). `data_sha256` covers the whole data file.
+The sidecar stores feature offsets into one specific version of the data file, but
+it does not identify that version, and a reader cannot detect a mismatch. Keeping
+the two files in step is the responsibility of whoever produces and publishes
+them: a data file and its sidecar MUST be written, replaced and deleted together,
+and a publisher MUST regenerate or remove the sidecar whenever the data file
+changes.
 
-A reader MUST NOT use the sidecar if `data_size` or `header_sha256` differs from
-the data file. A reader MAY also verify `data_sha256`, and MUST NOT use the
-sidecar if that verification fails. A reader that does not verify it cannot
-detect a rewrite that keeps both `data_size` and the header. Publishers MUST
-regenerate or remove the sidecar whenever the data file changes.
+Queries on a sidecar that does not match its data file can miss features or return
+the wrong ones. Readers that evaluate the actual predicate on each fetched feature
+(see section 9) remove wrong matches, but cannot find missing ones.
 
 ## 5. Columns
 

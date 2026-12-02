@@ -319,21 +319,16 @@ fn deep_tree_with_long_keys() {
 }
 
 #[test]
-fn rejects_stale_and_foreign_sidecars() {
+fn rejects_bad_magic_and_truncated_sidecar() {
     let a = build(&rows(50), true);
-    let b = build(&rows(51), true);
     let sc = sidecar(&a, &[IndexSpec::btree("id")]);
-    assert!(SidecarReader::open(Cursor::new(sc.clone()), &mut Cursor::new(&b)).is_err());
-    // Same size and header, different content: only the full hash notices.
-    let mut c = a.clone();
-    let last = c.len() - 1;
-    c[last] ^= 1;
-    let r = SidecarReader::open(Cursor::new(sc.clone()), &mut Cursor::new(&c)).unwrap();
-    assert!(r.verify_data_hash(&mut Cursor::new(&c)).is_err());
-    assert!(r.verify_data_hash(&mut Cursor::new(&a)).is_ok());
     let mut bad = sc.clone();
     bad[0] = b'x';
     assert!(SidecarReader::open(Cursor::new(bad), &mut Cursor::new(&a)).is_err());
+    assert!(SidecarReader::open(Cursor::new(sc[..10].to_vec()), &mut Cursor::new(&a)).is_err());
+    // Matching the data file is the caller's job: another file with the same columns opens.
+    let b = build(&rows(51), true);
+    assert!(SidecarReader::open(Cursor::new(sc), &mut Cursor::new(&b)).is_ok());
 }
 
 #[test]
