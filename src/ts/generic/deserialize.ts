@@ -15,6 +15,8 @@ export interface DeserializeOptions {
     headerMetaFn?: HeaderMetaFn;
     /** Header to request the file from. */
     headers?: HeadersInit;
+    /** Stop reading features and cancel pending reads when the signal is aborted. */
+    signal?: AbortSignal;
     /** Disable caching of the file. */
     nocache?: boolean;
 }

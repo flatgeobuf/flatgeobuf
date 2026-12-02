@@ -25,6 +25,29 @@ export function deserialize(
     input: Uint8Array | ReadableStream | string,
     ctx: DeserializeContext,
 ): AsyncGenerator<IFeature> {
+    const features = deserializeInput(input, ctx);
+    return ctx.signal ? withAbortSignal(features, ctx.signal) : features;
+}
+
+async function* withAbortSignal(features: AsyncGenerator<IFeature>, signal: AbortSignal): AsyncGenerator<IFeature> {
+    signal.throwIfAborted();
+    try {
+        for await (const feature of features) {
+            signal.throwIfAborted();
+            yield feature;
+            signal.throwIfAborted();
+        }
+    } catch (error) {
+        // Some browsers discard the abort reason when reading a partial response body.
+        signal.throwIfAborted();
+        throw error;
+    }
+}
+
+function deserializeInput(
+    input: Uint8Array | ReadableStream | string,
+    ctx: DeserializeContext,
+): AsyncGenerator<IFeature> {
     if (ctx.seekableZstd) {
         if (input instanceof ReadableStream) {
             throw new Error('Seekable Zstandard input must be a byte array or URL');

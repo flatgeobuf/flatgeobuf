@@ -44,8 +44,13 @@ export class HttpReader {
     // Fetch the header, preparing the reader to read Feature data.
     //
     // and potentially some opportunistic fetching of the index.
-    static async open(url: string, nocache: boolean, headers: HeadersInit = {}): Promise<HttpReader> {
-        return HttpReader.openSource(new HttpRangeClient(url, nocache, headers), nocache, headers);
+    static async open(
+        url: string,
+        nocache: boolean,
+        headers: HeadersInit = {},
+        signal?: AbortSignal,
+    ): Promise<HttpReader> {
+        return HttpReader.openSource(new HttpRangeClient(url, nocache, headers, signal), nocache, headers);
     }
 
     static async openSource(rangeClient: RangeClient, nocache = false, headers: HeadersInit = {}): Promise<HttpReader> {
@@ -310,7 +315,12 @@ export class HttpRangeClient {
     requestsEverMade = 0;
     bytesEverRequested = 0;
 
-    constructor(url: string, nocache: boolean, headers: HeadersInit = {}) {
+    constructor(
+        url: string,
+        nocache: boolean,
+        headers: HeadersInit = {},
+        private readonly signal?: AbortSignal,
+    ) {
         this.url = url;
         this.nocache = nocache;
         this.headers = headers;
@@ -356,7 +366,7 @@ export class HttpRangeClient {
         headers.set('Range', range);
         if (this.nocache) headers.set('Cache-Control', 'no-cache, no-store');
 
-        const response = await fetch(this.url, { headers });
+        const response = await fetch(this.url, { headers, signal: this.signal });
         if (!response.ok) throw new Error(`HTTP request failed: ${response.status} ${response.statusText}`);
         const arrayBuffer = await response.arrayBuffer();
         return arrayBuffer;

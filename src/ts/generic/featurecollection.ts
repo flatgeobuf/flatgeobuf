@@ -85,10 +85,29 @@ export async function* deserialize(input: Uint8Array, ctx: DeserializeContext): 
 }
 
 export async function* deserializeStream(input: ReadableStream, ctx: DeserializeContext): AsyncGenerator<IFeature> {
+    const signal = ctx.signal;
+    signal?.throwIfAborted();
+    const streamReader = input.getReader();
+    const reader = slice(streamReader);
+    const cancel = () => {
+        // A stream may reject cancellation. The consumer receives the signal's reason.
+        void streamReader.cancel(signal?.reason).catch(() => {});
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+        yield* readStreamFeatures(async (size) => {
+            const bytes = await reader.slice(size);
+            signal?.throwIfAborted();
+            return bytes;
+        }, ctx);
+    } finally {
+        signal?.removeEventListener('abort', cancel);
+        streamReader.releaseLock();
+    }
+}
+
+async function* readStreamFeatures(read: ReadFn, ctx: DeserializeContext): AsyncGenerator<IFeature> {
     const { fromFeature, headerMetaFn } = ctx;
-    const stream = input;
-    const reader = slice(stream);
-    const read: ReadFn = async (size) => await reader.slice(size);
 
     let bytes = new Uint8Array(await read(8, 'magic bytes'));
     if (!bytes.subarray(0, 3).every((v, i) => magicbytes[i] === v)) throw new Error('Not a FlatGeobuf file');
@@ -118,7 +137,7 @@ export async function* deserializeFiltered(input: string, ctx: DeserializeContex
     const { rect, fromFeature, headerMetaFn, nocache = false, headers = {} } = ctx;
     const url = input;
     if (!rect) throw new Error('The "rect" option is required');
-    const reader = await HttpReader.open(url, nocache, headers);
+    const reader = await HttpReader.open(url, nocache, headers, ctx.signal);
     console.debug('opened reader');
     if (headerMetaFn) headerMetaFn(reader.header);
     for await (const feature of reader.selectBbox(rect)) yield fromFeature(feature.id, feature.feature, reader.header);
@@ -130,7 +149,7 @@ export async function* deserializeSeekableZstdSource(
 ): AsyncGenerator<IFeature> {
     const { rect, fromFeature, headerMetaFn, nocache = false, headers = {} } = ctx;
     const { SeekableZstdReader } = await import('../seekable-zstd.js');
-    const source = await SeekableZstdReader.open(input, nocache, headers, browserWasmUrl);
+    const source = await SeekableZstdReader.open(input, nocache, headers, browserWasmUrl, ctx.signal);
     if (rect) {
         const reader = await HttpReader.openSource(source, nocache, headers);
         if (headerMetaFn) headerMetaFn(reader.header);
