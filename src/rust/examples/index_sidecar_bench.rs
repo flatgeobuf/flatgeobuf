@@ -5,10 +5,80 @@
 use flatgeobuf::index_sidecar::*;
 use flatgeobuf::{ColumnType, FeatureProperties, FgbWriter, GeometryType};
 use geozero::{ColumnValue, PropertyProcessor};
-use std::io::Cursor;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Minimal HTTP/1.1 server answering `Range: bytes=a-b` requests for one in-memory file.
+fn serve(body: Vec<u8>) -> (String, Arc<AtomicU64>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let hits = Arc::new(AtomicU64::new(0));
+    let h = hits.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut c) = conn else { continue };
+            let mut rd = BufReader::new(c.try_clone().unwrap());
+            let mut range = None;
+            let mut line = String::new();
+            while rd.read_line(&mut line).is_ok() && line.trim() != "" {
+                if let Some(r) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                    let (a, b) = r.trim().split_once('-').unwrap();
+                    range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                }
+                line.clear();
+            }
+            h.fetch_add(1, Ordering::SeqCst);
+            let Some((a, b)) = range else { continue };
+            let b = b.min(body.len() - 1);
+            let part = &body[a..=b];
+            let _ = write!(
+                c,
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                part.len()
+            );
+            let _ = c.write_all(part);
+        }
+    });
+    (addr, hits)
+}
+
+/// Sidecar source reading over HTTP range requests.
+struct HttpRange(String);
+
+impl RangeRead for HttpRange {
+    fn read_range(&mut self, offset: u64, len: u64) -> flatgeobuf::Result<Vec<u8>> {
+        let mut c = TcpStream::connect(&self.0)?;
+        write!(
+            c,
+            "GET /x.fgx HTTP/1.1\r\nHost: x\r\nRange: bytes={}-{}\r\nConnection: close\r\n\r\n",
+            offset,
+            offset + len - 1
+        )?;
+        let mut rd = BufReader::new(c);
+        let mut line = String::new();
+        rd.read_line(&mut line)?;
+        assert!(line.contains("206"), "{line}");
+        let mut n = 0usize;
+        loop {
+            line.clear();
+            rd.read_line(&mut line)?;
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                n = v.trim().parse().unwrap();
+            }
+        }
+        let mut out = vec![0u8; n];
+        rd.read_exact(&mut out)?;
+        Ok(out)
+    }
+}
 
 fn main() -> Res<()> {
     let n: usize = std::env::args()
@@ -135,6 +205,32 @@ fn main() -> Res<()> {
                 );
             }
         }
+    }
+
+    // The same queries with the sidecar behind real HTTP range requests.
+    let (addr, hits) = serve(sc.clone());
+    let mut h = SidecarReader::open(HttpRange(addr), &mut Cursor::new(&data))?;
+    println!(
+        "\nover HTTP (sidecar requests only; each hit also costs one data file range request):"
+    );
+    let t = Instant::now();
+    let got = h.lookup("id", KeyValue::Int((n as i64 / 3) * 7))?;
+    println!(
+        "id lookup: {} hit, {} HTTP requests incl. open, {:?} total",
+        got.len(),
+        hits.load(Ordering::SeqCst),
+        t.elapsed()
+    );
+    for pat in ["kamiren", "ox street 17"] {
+        let b = hits.load(Ordering::SeqCst);
+        let t = Instant::now();
+        let c = h.substring("name", pat)?.unwrap();
+        println!(
+            "substring {pat:?}: {} candidates, {} HTTP requests, {:?}",
+            c.len(),
+            hits.load(Ordering::SeqCst) - b,
+            t.elapsed()
+        );
     }
     Ok(())
 }
