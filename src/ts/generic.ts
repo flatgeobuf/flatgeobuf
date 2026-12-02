@@ -50,5 +50,5 @@ export function readMetadata(url: string, nocache = false, headers: HeadersInit 
 export type { DeserializeContext, DeserializeOptions } from './generic/deserialize.js';
 export type { IFeature, IProperties } from './generic/feature.js';
 export { parseProperties } from './generic/feature.js';
-export { type FromFeatureFn, serialize } from './generic/featurecollection.js';
+export { type FromFeatureFn, type SerializeOptions, serialize } from './generic/featurecollection.js';
 export type { ISimpleGeometry } from './generic/geometry.js';
