@@ -1,6 +1,6 @@
 [package]
 name = "flatgeobuf"
-version = "6.1.0"
+version = "7.0.0"
 authors = ["Pirmin Kalberer <pka@sourcepole.ch>"]
 edition = "2021"
 description = "FlatGeobuf for Rust"
@@ -8,14 +8,14 @@ homepage = "https://flatgeobuf.org/"
 repository = "https://github.com/flatgeobuf/flatgeobuf/tree/master/src/rust"
 readme = "README.md"
 documentation = "https://docs.rs/flatgeobuf/"
-license = "BSD-2-Clause"
+license = "BSD-2-Clause AND (MIT OR Apache-2.0)"
 keywords = ["geo", "r-tree", "spatial"]
 rust-version = "1.85.0"
 
 [features]
 default = ["http", "default-tls"]
-http = ["http-range-client", "bytes", "reqwest"]
-default-tls = ["http-range-client?/default-tls"]
+http = ["bytes", "reqwest", "async-trait"]
+default-tls = ["reqwest?/default-tls"]
 
 [dependencies]
 # chore: FlatBuffers does not follow SemVer, but rather uses a format of the date of the release.
@@ -25,14 +25,12 @@ flatbuffers = "=24.12.23"
 byteorder = "1.5.1"
 geozero = { version = "0.15.1", default-features = false }
 geo-traits = "0.3"
-http-range-client = { version = "0.9.1", optional = true, default-features = false, features = [
-    "reqwest-async",
-] }
+async-trait = { version = "0.1.92", optional = true }
 bytes = { version = "1.12.2", optional = true }
 log = "0.4.35"
 fallible-streaming-iterator = "0.1.9"
 tempfile = "3.27.0"
-reqwest = { version = "0.12.28", optional = true, default-features = false }
+reqwest = { version = "0.13.5", optional = true, default-features = false }
 
 [dev-dependencies]
 geozero = { version = "0.15.1", default-features = true }
@@ -40,12 +38,11 @@ seek_bufread = "1.2.2"
 rand = "0.10.4"
 hex = "0.4.3"
 criterion = { version = "0.8.2", features = ["async_tokio"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 # One test needs SSL support; just use the default system bindings for that.
-reqwest = { version = "0.12.28", default-features = true }
+reqwest = { version = "0.13.5", default-features = true }
 geo-types = "0.7.21"
 yocalhost = "0.5.0"
-async-trait = "0.1.92"
 
 [[bench]]
 name = "read"

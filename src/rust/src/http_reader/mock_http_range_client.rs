@@ -1,6 +1,6 @@
+use crate::http_range_client::AsyncHttpRangeClient;
 use crate::{HttpFgbReader, Result};
 use bytes::Bytes;
-use http_range_client::AsyncHttpRangeClient;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -19,7 +19,8 @@ impl HttpFgbReader<MockHttpRangeClient> {
 
         let stats = Arc::new(RwLock::new(RequestStats::new()));
         let http_client = MockHttpRangeClient::new(path, stats.clone());
-        let client = http_range_client::AsyncBufferedHttpRangeClient::with(http_client, path);
+        let client =
+            crate::http_range_client::AsyncBufferedHttpRangeClient::with(http_client, path);
         Ok((Self::_open(client).await?, stats))
     }
 }
@@ -46,7 +47,7 @@ impl RequestStats {
 
 #[async_trait::async_trait]
 impl AsyncHttpRangeClient for MockHttpRangeClient {
-    async fn get_range(&self, url: &str, range: &str) -> http_range_client::Result<Bytes> {
+    async fn get_range(&self, url: &str, range: &str) -> crate::http_range_client::Result<Bytes> {
         assert_eq!(url, self.path.to_str().unwrap());
 
         /// This is a hack, but we need the start and length of the range
@@ -90,7 +91,7 @@ impl AsyncHttpRangeClient for MockHttpRangeClient {
         &self,
         _url: &str,
         _header: &str,
-    ) -> http_range_client::Result<Option<String>> {
+    ) -> crate::http_range_client::Result<Option<String>> {
         unimplemented!()
     }
 }

@@ -6,7 +6,7 @@ pub enum Error {
     MissingMagicBytes,
     NoIndex,
     #[cfg(feature = "http")]
-    HttpClient(http_range_client::HttpError),
+    HttpClient(crate::http_range_client::HttpError),
     IllegalHeaderSize(usize),
     InvalidFlatbuffer(InvalidFlatbuffer),
     IO(std::io::Error),
@@ -44,8 +44,8 @@ impl From<InvalidFlatbuffer> for Error {
 }
 
 #[cfg(feature = "http")]
-impl From<http_range_client::HttpError> for Error {
-    fn from(value: http_range_client::HttpError) -> Self {
+impl From<crate::http_range_client::HttpError> for Error {
+    fn from(value: crate::http_range_client::HttpError) -> Self {
         Error::HttpClient(value)
     }
 }

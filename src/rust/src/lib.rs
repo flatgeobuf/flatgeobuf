@@ -118,6 +118,8 @@ mod geometry_reader;
 #[rustfmt::skip]
 mod header_generated;
 #[cfg(feature = "http")]
+pub mod http_range_client;
+#[cfg(feature = "http")]
 mod http_reader;
 pub mod packed_r_tree;
 mod properties_reader;

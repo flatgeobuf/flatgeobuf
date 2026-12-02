@@ -1,14 +1,14 @@
 use crate::feature_generated::*;
 use crate::header_generated::*;
+use crate::http_range_client::{
+    AsyncBufferedHttpRangeClient, AsyncHttpRangeClient, BufferedHttpRangeClient,
+};
 use crate::packed_r_tree::{HttpRange, HttpSearchResultItem, NodeItem, PackedRTree};
 use crate::properties_reader::FgbFeature;
 use crate::{check_magic_bytes, HEADER_MAX_BUFFER_SIZE};
 use crate::{Error, Result};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{BufMut, Bytes, BytesMut};
-use http_range_client::{
-    AsyncBufferedHttpRangeClient, AsyncHttpRangeClient, BufferedHttpRangeClient,
-};
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -393,9 +393,9 @@ impl FeatureBatch {
 }
 
 mod geozero_api {
+    use crate::http_range_client::AsyncHttpRangeClient;
     use crate::AsyncFeatureIter;
     use geozero::{error::Result, FeatureAccess, FeatureProcessor};
-    use http_range_client::AsyncHttpRangeClient;
 
     impl<T: AsyncHttpRangeClient> AsyncFeatureIter<T> {
         /// Read and process all selected features
