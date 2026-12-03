@@ -1,0 +1,483 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { ArrayReader } from '../array-reader.js';
+import type { ColumnMeta } from '../column-meta.js';
+import { ColumnType } from '../flat-geobuf/column-type.js';
+import type { RangeClient } from '../http-reader.js';
+import { caseFold, cmpKeys, keyFromQuery, keyKindForColumn, SidecarError, trigramKeys } from './codec.js';
+import { SidecarReader } from './reader.js';
+import { buildSidecar, scanFeatures, type TestIndex } from './test-utils.js';
+
+const file = (name: string) => new Uint8Array(readFileSync(`test/data/${name}`));
+
+function column(name: string, type: ColumnType): ColumnMeta {
+    return {
+        name,
+        type,
+        title: null,
+        description: null,
+        width: -1,
+        precision: -1,
+        scale: -1,
+        nullable: true,
+        unique: false,
+        primary_key: false,
+    };
+}
+
+/** A source over bytes that records every request. */
+class Recording implements RangeClient {
+    calls: [number, number][] = [];
+    constructor(private bytes: Uint8Array) {}
+    async getRange(begin: number, length: number): Promise<ArrayBuffer> {
+        this.calls.push([begin, length]);
+        return this.bytes.slice(begin, begin + length).buffer as ArrayBuffer;
+    }
+}
+
+const sorted = (a: number[]) => [...a].sort((x, y) => x - y);
+
+describe('sidecars written by the Rust implementation', () => {
+    const countries = scanFeatures(file('countries.fgb'));
+    const us = scanFeatures(file('UScounties.fgb'));
+    const poly = scanFeatures(file('poly00.fgb'));
+
+    const offsetsWhere = (s: ReturnType<typeof scanFeatures>, test: (p: Record<string, unknown>) => boolean) =>
+        s.features.filter((f) => test(f.properties)).map((f) => f.offset);
+
+    it('lists the usable indexes', async () => {
+        const r = await SidecarReader.open(file('countries.fgb.fgx'), countries.columns);
+        expect(r.indexes).toEqual([
+            { column: 'id', type: 'btree', unique: true },
+            { column: 'name', type: 'btree', unique: false },
+            { column: 'name', type: 'trigram', unique: false },
+        ]);
+        expect(r.hasBtree('id')).toBe(true);
+        expect(r.hasTrigram('id')).toBe(false);
+        expect(r.hasTrigram('name')).toBe(true);
+    });
+
+    it('looks up values, finding every feature and nothing else', async () => {
+        const r = await SidecarReader.open(file('countries.fgb.fgx'), countries.columns);
+        for (const f of countries.features) {
+            expect(await r.lookup('id', f.properties.id as string)).toEqual([f.offset]);
+            expect(await r.lookup('name', f.properties.name as string)).toEqual([f.offset]);
+        }
+        expect(await r.lookup('id', 'XXX')).toEqual([]);
+        expect(await r.lookup('id', '')).toEqual([]);
+        expect(await r.lookup('name', 'france')).toEqual([]);
+    });
+
+    it('answers range queries like a scan, for every kind of bound', async () => {
+        const r = await SidecarReader.open(file('countries.fgb.fgx'), countries.columns);
+        const names = countries.features.map((f) => f.properties.name as string);
+        const probes = ['', 'A', 'Argentina', 'Chad', 'France', 'N', 'Zz', '\u00e9'];
+        for (const a of probes) {
+            for (const b of probes) {
+                for (const [lo, hi] of [
+                    ['gte', 'lt'],
+                    ['gt', 'lte'],
+                    ['gte', 'lte'],
+                    ['gt', 'lt'],
+                ] as const) {
+                    const got = await r.range('name', { [lo]: a, [hi]: b });
+                    const want = offsetsWhere(countries, (p) => {
+                        const n = p.name as string;
+                        // Strings order bytewise, which equals code point order for these ASCII probes.
+                        const okLo = lo === 'gte' ? n >= a : n > a;
+                        const okHi = hi === 'lte' ? n <= b : n < b;
+                        return okLo && okHi;
+                    });
+                    expect(got, `${lo} ${a} ${hi} ${b}`).toEqual(sorted(want));
+                }
+            }
+        }
+        expect((await r.range('name', {})).length).toBe(names.length);
+        expect((await r.range('name', { gte: 'M' })).length).toBe(names.filter((n) => n >= 'M').length);
+        expect((await r.range('name', { lt: 'M' })).length).toBe(names.filter((n) => n < 'M').length);
+    });
+
+    it('finds substring candidates that include every true match, ignoring case', async () => {
+        const r = await SidecarReader.open(file('countries.fgb.fgx'), countries.columns);
+        for (const pattern of ['stan', 'STAN', 'land', 'ia', 'United', 'and', 'Rep', 'zzz', 'antarc', 'republic of']) {
+            const cand = await r.substring('name', pattern);
+            const want = offsetsWhere(countries, (p) => caseFold(p.name as string).includes(caseFold(pattern)));
+            if (caseFold(pattern).length < 3) {
+                expect(cand).toBeUndefined();
+                continue;
+            }
+            expect(cand, pattern).toBeDefined();
+            for (const o of want) expect(cand, `${pattern} misses ${o}`).toContain(o);
+            expect(cand).toEqual(sorted(cand as number[]));
+            // Candidates share every trigram of the pattern, so they are few for a selective pattern.
+            if (pattern === 'zzz') expect(cand).toEqual([]);
+        }
+        expect(await r.substring('name', 'ab')).toBeUndefined();
+        expect(await r.substring('name', '')).toBeUndefined();
+        expect(await r.substring('name', '\u00e9\u00e9')).toBeUndefined();
+    });
+
+    it('reads multi-level trees and posting lists', async () => {
+        const r = await SidecarReader.open(file('UScounties.fgb.fgx'), us.columns);
+        for (const f of us.features.filter((_, i) => i % 37 === 0)) {
+            expect(await r.lookup('FIPS', f.properties.FIPS as string)).toEqual([f.offset]);
+        }
+        // STATE has few keys with long posting lists.
+        const tx = await r.lookup('STATE', 'TX');
+        expect(tx).toEqual(sorted(offsetsWhere(us, (p) => p.STATE === 'TX')));
+        expect(tx.length).toBeGreaterThan(200);
+        const cand = (await r.substring('NAME', 'Washington')) as number[];
+        const want = offsetsWhere(us, (p) => (p.NAME as string).includes('Washington'));
+        expect(want.length).toBeGreaterThan(5);
+        for (const o of want) expect(cand).toContain(o);
+        const range = await r.range('FIPS', { gte: '48000', lt: '49000' });
+        expect(range).toEqual(
+            sorted(offsetsWhere(us, (p) => (p.FIPS as string) >= '48000' && (p.FIPS as string) < '49000')),
+        );
+    });
+
+    it('reads every fixed width column type, with the values the Rust test file holds', async () => {
+        const data = file('alldatatypes.fgb');
+        const columns = ArrayReader.open(data).header.columns as ColumnMeta[];
+        const r = await SidecarReader.open(file('alldatatypes.fgb.fgx'), columns);
+        const hits: [string, number | bigint | boolean | string | Date][] = [
+            ['byte', -1],
+            ['ubyte', 255],
+            ['bool', true],
+            ['short', -1],
+            ['ushort', 65535],
+            ['int', -1],
+            ['uint', 4294967295],
+            ['long', -1n],
+            ['ulong', 18446744073709551615n],
+            ['float', 0],
+            ['double', 0],
+            ['string', 'X'],
+            ['datetime', '2020-02-29T12:34:56Z'],
+            ['datetime', new Date('2020-02-29T12:34:56Z')],
+            ['datetime', '2020-02-29T14:34:56+02:00'],
+            ['datetime', '2020-02-29T12:34:56'],
+        ];
+        for (const [name, value] of hits) expect(await r.lookup(name, value), `${name} ${String(value)}`).toEqual([0]);
+        const misses: [string, number | bigint | boolean | string | Date][] = [
+            ['byte', 1],
+            ['ubyte', 254],
+            ['bool', false],
+            ['ulong', 18446744073709551614n],
+            ['float', 1],
+            ['string', 'x'],
+            ['datetime', '2020-02-29T12:34:57Z'],
+        ];
+        for (const [name, value] of misses) expect(await r.lookup(name, value), `${name} ${String(value)}`).toEqual([]);
+        expect(await r.range('ulong', { gt: 18446744073709551614n })).toEqual([0]);
+        expect(await r.range('long', { lt: 0n })).toEqual([0]);
+        expect(await r.range('long', { gte: 0n })).toEqual([]);
+        // The trigram index on `string` is empty (the only value has one character).
+        expect(r.hasTrigram('string')).toBe(true);
+        expect(await r.substring('string', 'XXX')).toEqual([]);
+        // A value of the wrong type is rejected, not silently coerced.
+        await expect(r.lookup('byte', 'a')).rejects.toThrow(SidecarError);
+        await expect(r.lookup('byte', 300)).rejects.toThrow(/out of range/);
+        await expect(r.lookup('string', 1)).rejects.toThrow(/does not match/);
+    });
+
+    it('reads float columns exactly as stored', async () => {
+        const columns = ArrayReader.open(file('poly00.fgb')).header.columns as ColumnMeta[];
+        const r = await SidecarReader.open(file('poly00.fgb.fgx'), columns);
+        for (const f of poly.features) {
+            expect(await r.lookup('EAS_ID', f.properties.EAS_ID as number)).toEqual([f.offset]);
+            expect(await r.lookup('AREA', f.properties.AREA as number)).toEqual([f.offset]);
+        }
+        const big = await r.range('AREA', { gt: 250000 });
+        expect(big).toEqual(sorted(offsetsWhere(poly, (p) => (p.AREA as number) > 250000)));
+        for (const pattern of ['350434', '3504341', '043', '35043369']) {
+            const cand = (await r.substring('PRFEDEA', pattern)) as number[];
+            const want = offsetsWhere(poly, (p) => (p.PRFEDEA as string).includes(pattern));
+            expect(want.length).toBeGreaterThan(0);
+            for (const o of want) expect(cand, pattern).toContain(o);
+        }
+    });
+});
+
+describe('trees of every shape', () => {
+    const intKind = keyKindForColumn(ColumnType.Int) as NonNullable<ReturnType<typeof keyKindForColumn>>;
+    const strKind = keyKindForColumn(ColumnType.String) as NonNullable<ReturnType<typeof keyKindForColumn>>;
+
+    // Pseudo random but reproducible.
+    let seed = 12345;
+    const rand = (n: number) => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed % n;
+    };
+
+    function makeInt(n: number, duplicates: boolean, leafEntries: number, fanout: number) {
+        const values: number[] = [];
+        for (let i = 0; i < n; i++) values.push(duplicates ? rand(Math.max(n / 4, 2)) * 3 - 100 : i * 3 - 100);
+        const rows = values.map((v, i) => ({ v, offset: i * 40 + (i % 7) }));
+        const keyOf = (v: number) => keyFromQuery(intKind, v);
+        const grouped = new Map<number, number[]>();
+        for (const r of rows) grouped.set(r.v, [...(grouped.get(r.v) ?? []), r.offset]);
+        const entries = [...grouped.entries()]
+            .map(([v, offsets]) => ({ key: keyOf(v), offsets: sorted(offsets) }))
+            .sort((a, b) => cmpKeys(intKind, a.key, b.key));
+        const index: TestIndex = { column: 'v', type: 'btree', kind: intKind, entries, leafEntries, fanout };
+        return { rows, bytes: buildSidecar([index]), columns: [column('v', ColumnType.Int)] };
+    }
+
+    it.each([
+        { n: 0, dup: false, leaf: 4, fan: 3 },
+        { n: 1, dup: false, leaf: 4, fan: 3 },
+        { n: 4, dup: false, leaf: 4, fan: 3 },
+        { n: 5, dup: false, leaf: 4, fan: 3 },
+        { n: 300, dup: false, leaf: 4, fan: 3 },
+        { n: 2000, dup: true, leaf: 5, fan: 2 },
+        { n: 2000, dup: true, leaf: 64, fan: 16 },
+        { n: 700, dup: true, leaf: 1, fan: 2 },
+    ])(
+        'answers lookups and ranges like a scan: $n values, duplicates $dup, leaves of $leaf, fanout $fan',
+        async (c) => {
+            const { rows, bytes, columns } = makeInt(c.n, c.dup, c.leaf, c.fan);
+            const r = await SidecarReader.open(bytes, columns);
+            const lookup = (v: number) => sorted(rows.filter((x) => x.v === v).map((x) => x.offset));
+            for (let i = 0; i < 60; i++) {
+                const v = rand(Math.max(c.n, 2)) * 3 - 100 + (i % 3 === 0 ? 1 : 0);
+                expect(await r.lookup('v', v), `lookup ${v}`).toEqual(lookup(v));
+            }
+            for (let i = 0; i < 40; i++) {
+                const a = rand(Math.max(c.n, 2) * 3) - 120;
+                const b = a + rand(300);
+                for (const [lo, hi] of [
+                    ['gte', 'lte'],
+                    ['gt', 'lt'],
+                    ['gte', 'lt'],
+                ] as const) {
+                    const got = await r.range('v', { [lo]: a, [hi]: b });
+                    const want = sorted(
+                        rows
+                            .filter((x) => (lo === 'gte' ? x.v >= a : x.v > a) && (hi === 'lte' ? x.v <= b : x.v < b))
+                            .map((x) => x.offset),
+                    );
+                    expect(got, `${lo} ${a} ${hi} ${b}`).toEqual(want);
+                }
+            }
+            expect(await r.range('v', {})).toEqual(sorted(rows.map((x) => x.offset)));
+            expect(await r.range('v', { gt: 5, lt: 5 })).toEqual([]);
+            expect(await r.range('v', { gt: 10, lt: 5 })).toEqual([]);
+        },
+    );
+
+    it('fetches the internal pages once and then one leaf per lookup', async () => {
+        const { bytes, columns } = makeInt(3000, false, 6, 4);
+        const client = new Recording(bytes);
+        const r = await SidecarReader.open(client, columns);
+        expect(client.calls).toEqual([[0, 4096]]);
+        r.resetStats();
+        await r.lookup('v', 1500 * 3 - 100);
+        // One request for all internal pages, one for the leaf.
+        expect(r.stats.requests).toBe(2);
+        expect(r.stats.rounds).toBe(2);
+        r.resetStats();
+        await r.lookup('v', 20 * 3 - 100);
+        await r.lookup('v', 2999 * 3 - 100);
+        expect(r.stats).toEqual({ requests: 2, bytes: expect.any(Number), rounds: 2 });
+        // Pages are not fetched again for concurrent lookups either.
+        const fresh = await SidecarReader.open(new Recording(bytes), columns);
+        fresh.resetStats();
+        await Promise.all([1, 500, 900, 1400, 2000].map((i) => fresh.lookup('v', i * 3 - 100)));
+        expect(fresh.stats.requests).toBeLessThanOrEqual(1 + 5);
+    });
+
+    it('reads a range with consecutive leaf pages in few requests', async () => {
+        const { rows, bytes, columns } = makeInt(4000, false, 8, 4);
+        const r = await SidecarReader.open(new Recording(bytes), columns);
+        r.resetStats();
+        const got = await r.range('v', { gte: 100, lt: 6000 });
+        expect(got).toEqual(sorted(rows.filter((x) => x.v >= 100 && x.v < 6000).map((x) => x.offset)));
+        expect(got.length).toBeGreaterThan(1900);
+        // 240 leaf pages and their posting data come in a handful of requests, not hundreds.
+        expect(r.stats.requests).toBeLessThan(12);
+    });
+
+    it('looks up several trigrams with one batch per level', async () => {
+        const words = ['alpha', 'beta', 'gamma', 'delta', 'omega', 'sigma', 'kappa', 'theta'];
+        const rows: { offset: number; name: string }[] = [];
+        for (let i = 0; i < 1500; i++)
+            rows.push({ offset: i * 64, name: `${words[i % 8]} ${words[(i * 5) % 8]} #${i}` });
+        const grams = new Map<string, number[]>();
+        for (const r of rows)
+            for (const g of trigramKeys(r.name).map((k) => new TextDecoder().decode(k))) {
+                grams.set(g, [...(grams.get(g) ?? []), r.offset]);
+            }
+        const entries = [...grams.entries()]
+            .map(([g, offsets]) => ({ key: new TextEncoder().encode(g), offsets }))
+            .sort((a, b) => cmpKeys(strKind, a.key, b.key));
+        const bytes = buildSidecar([
+            { column: 'name', type: 'trigram', kind: strKind, entries, leafEntries: 6, fanout: 4 },
+        ]);
+        const client = new Recording(bytes);
+        const r = await SidecarReader.open(client, [column('name', ColumnType.String)]);
+        r.resetStats();
+        const cand = (await r.substring('name', 'alpha beta #1')) as number[];
+        const want = rows.filter((x) => x.name.includes('alpha beta #1')).map((x) => x.offset);
+        for (const o of want) expect(cand).toContain(o);
+        expect(cand.length).toBeLessThan(rows.length / 4);
+        // Thirteen trigrams, a tree of several levels: far fewer requests than keys times levels.
+        expect(r.stats.rounds).toBeLessThanOrEqual(8);
+        expect(r.stats.requests).toBeLessThanOrEqual(12);
+    });
+});
+
+describe('compatibility', () => {
+    const strKind = keyKindForColumn(ColumnType.String) as NonNullable<ReturnType<typeof keyKindForColumn>>;
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const one = (extra: Partial<TestIndex> = {}): TestIndex => ({
+        column: 'name',
+        type: 'btree',
+        kind: strKind,
+        entries: [{ key: enc('a'), offsets: [5] }],
+        ...extra,
+    });
+    const cols = [column('name', ColumnType.String), column('blob', ColumnType.Binary), column('n', ColumnType.Int)];
+
+    it('skips indexes of an unknown type or normalization, and unusable ones', async () => {
+        const bytes = buildSidecar([
+            one({ rawType: 7 }),
+            one({ rawNormalization: 9 }),
+            one({ type: 'trigram', rawNormalization: 0 }), // trigram with Exact normalization
+            one({ type: 'btree', rawNormalization: 1 }), // btree with SimpleCaseFold
+            one({ column: 'missing' }),
+            one({ column: 'blob' }), // Binary has no B-tree
+            one({ column: 'n', type: 'trigram' }), // trigram on a non-String column
+            one(),
+        ]);
+        const r = await SidecarReader.open(bytes, cols);
+        expect(r.indexes).toEqual([{ column: 'name', type: 'btree', unique: false }]);
+        expect(await r.lookup('name', 'a')).toEqual([5]);
+    });
+
+    it('ignores the patch level and rejects another major version', async () => {
+        const bytes = buildSidecar([one()]);
+        const patched = bytes.slice();
+        patched[7] = 9;
+        expect(await (await SidecarReader.open(patched, cols)).lookup('name', 'a')).toEqual([5]);
+        const v2 = bytes.slice();
+        v2[3] = 2;
+        await expect(SidecarReader.open(v2, cols)).rejects.toThrow(/magic/);
+    });
+
+    it('names the indexes it has when asked for one that does not exist', async () => {
+        const r = await SidecarReader.open(buildSidecar([one()]), cols);
+        await expect(r.lookup('n', 1)).rejects.toThrow(/no B-tree index on column "n".*name \(btree\)/);
+        await expect(r.substring('name', 'abc')).rejects.toThrow(/no trigram index/);
+        await expect(r.range('missing', {})).rejects.toThrow(SidecarError);
+        await expect(r.range('name', { gt: 'a', gte: 'a' })).rejects.toThrow(/both gt and gte/);
+        await expect(r.range('name', { lt: 'a', lte: 'a' })).rejects.toThrow(/both lt and lte/);
+    });
+
+    it('accepts the column list as a promise and with unknown columns', async () => {
+        const r = await SidecarReader.open(buildSidecar([one()]), Promise.resolve(cols));
+        expect(r.hasBtree('name')).toBe(true);
+        const none = await SidecarReader.open(buildSidecar([one()]), null);
+        expect(none.indexes).toEqual([]);
+    });
+
+    it('opens an empty sidecar and an index without entries', async () => {
+        expect((await SidecarReader.open(buildSidecar([]), cols)).indexes).toEqual([]);
+        const r = await SidecarReader.open(buildSidecar([one({ entries: [] })]), cols);
+        expect(await r.lookup('name', 'a')).toEqual([]);
+        expect(await r.range('name', {})).toEqual([]);
+    });
+});
+
+describe('bad input', () => {
+    const data = file('countries.fgb');
+    const columns = ArrayReader.open(data).header.columns as ColumnMeta[];
+    const good = file('countries.fgb.fgx');
+
+    it('rejects what is not a sidecar', async () => {
+        for (const bytes of [
+            new Uint8Array(0),
+            new Uint8Array(11),
+            data.slice(0, 5000),
+            good.slice(0, 10),
+            good.slice(0, 40),
+        ]) {
+            await expect(SidecarReader.open(bytes, columns)).rejects.toThrow(SidecarError);
+        }
+        const huge = good.slice();
+        new DataView(huge.buffer).setUint32(8, 0x7fffffff, true);
+        await expect(SidecarReader.open(huge, columns)).rejects.toThrow(/directory size/);
+        const tiny = good.slice();
+        new DataView(tiny.buffer).setUint32(8, 3, true);
+        await expect(SidecarReader.open(tiny, columns)).rejects.toThrow(/directory size/);
+    });
+
+    it('reports a source that ignores the range, or answers short', async () => {
+        const whole: RangeClient = { getRange: async () => good.slice().buffer as ArrayBuffer };
+        await expect(SidecarReader.open(whole, columns)).rejects.toThrow(/ignored the range/);
+
+        // A larger sidecar, so that pages are fetched after opening. The source cuts the last
+        // byte of every later request, as a server that closes the connection early might.
+        const usData = file('UScounties.fgb');
+        const usColumns = ArrayReader.open(usData).header.columns as ColumnMeta[];
+        const us = file('UScounties.fgb.fgx');
+        const cutting: RangeClient = {
+            getRange: async (begin, length) =>
+                us.slice(begin, begin + (begin === 0 ? length : length - 1)).buffer as ArrayBuffer,
+        };
+        const r = await SidecarReader.open(cutting, usColumns);
+        await expect(r.lookup('FIPS', '48201')).rejects.toThrow(/short read/);
+        // The failure is not remembered: a source that works afterwards works.
+        const flaky = { fail: true };
+        const recovering: RangeClient = {
+            getRange: async (begin, length) => {
+                if (begin > 0 && flaky.fail) throw new Error('network down');
+                return us.slice(begin, begin + length).buffer as ArrayBuffer;
+            },
+        };
+        const r2 = await SidecarReader.open(recovering, usColumns);
+        await expect(r2.lookup('FIPS', '48201')).rejects.toThrow(/network down/);
+        flaky.fail = false;
+        expect(await r2.lookup('FIPS', '48201')).toHaveLength(1);
+    });
+
+    it('never crashes or hangs on corrupted bytes', async () => {
+        // Flip each byte of the directory and of the first blobs in turn, and flip random bytes.
+        let seed = 99;
+        const rand = (n: number) => {
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+            return seed % n;
+        };
+        const attempts: Uint8Array[] = [];
+        for (let i = 8; i < 700; i++) {
+            const b = good.slice();
+            b[i] ^= 0xff;
+            attempts.push(b);
+        }
+        for (let i = 0; i < 400; i++) {
+            const b = good.slice();
+            for (let k = 0; k < 1 + rand(4); k++) b[rand(b.length)] = rand(256);
+            attempts.push(b);
+        }
+        let usable = 0;
+        for (const bytes of attempts) {
+            try {
+                const r = await SidecarReader.open(bytes, columns);
+                for (const idx of r.indexes) {
+                    if (idx.type === 'btree') {
+                        await r.lookup(idx.column, 'France');
+                        await r.range(idx.column, { gte: 'B', lt: 'D' });
+                    } else {
+                        await r.substring(idx.column, 'stan');
+                    }
+                }
+                usable++;
+            } catch (e) {
+                // Only a SidecarError (or a flatbuffers read error on a broken directory) may escape.
+                expect(e).toBeInstanceOf(Error);
+                expect((e as Error).name, (e as Error).message).toBe('SidecarError');
+            }
+        }
+        expect(usable).toBeGreaterThan(0);
+    });
+});

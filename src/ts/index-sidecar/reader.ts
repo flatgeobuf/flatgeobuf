@@ -1,0 +1,529 @@
+import * as flatbuffers from 'flatbuffers';
+import type { ColumnMeta } from '../column-meta.js';
+import { ColumnType } from '../flat-geobuf/column-type.js';
+import { Directory } from '../flat-geobuf/fgx/directory.js';
+import { IndexType } from '../flat-geobuf/fgx/index-type.js';
+import { Normalization } from '../flat-geobuf/fgx/normalization.js';
+import { HttpRangeClient, type RangeClient } from '../http-reader.js';
+import {
+    caseFoldCodePoints,
+    cmpKeys,
+    fail,
+    type KeyKind,
+    type KeyValue,
+    keyFromQuery,
+    keyKindForColumn,
+    trigramKeys,
+} from './codec.js';
+import { type ChildEntry, decodeList, intersect, type LeafEntry, lastLe, parseInternal, parseLeaf } from './tree.js';
+
+/** Magic bytes of a sidecar: `fgx`, major version 1, `fgx`, patch level 0. The patch level is ignored. */
+const MAGIC = [0x66, 0x67, 0x78, 0x01, 0x66, 0x67, 0x78];
+/** Bytes requested first when opening, so the directory usually arrives in one request. */
+const OPEN_PREFIX = 4096;
+const MAX_DIRECTORY = 16 * 1024 * 1024;
+/** Largest single range read, a guard against corrupt lengths. */
+const MAX_READ = 64 * 1024 * 1024;
+/** Merged requests do not grow beyond this. */
+const MAX_SPAN = 16 * 1024 * 1024;
+/** Posting lists closer together than this share one request. */
+const COALESCE_GAP = 4096;
+/** Internal pages are kept in memory when they take at most this many bytes. */
+const UPPER_CACHE_MAX = 4 * 1024 * 1024;
+/** Requests of one batch that are in flight at once. */
+const MAX_CONCURRENT = 8;
+/** Posting lists fetched per round after the rarest one. */
+const LIST_BATCH = 4;
+/**
+ * A further posting list is only fetched if it is shorter than this many bytes per remaining
+ * candidate, because reading a candidate feature costs about that much. A guess, not measured.
+ */
+const FEATURE_COST_BYTES = 512;
+
+export type { KeyValue } from './codec.js';
+
+/** Where an index sidecar is read from: a URL, the bytes themselves or a range client. */
+export type SidecarSource = string | Uint8Array | RangeClient;
+
+/** Which kind of lookup an index serves. */
+export type SidecarIndexType = 'btree' | 'trigram';
+
+export interface SidecarIndexInfo {
+    column: string;
+    type: SidecarIndexType;
+    /** B-tree only: every key has exactly one feature. */
+    unique: boolean;
+}
+
+/** Requests made to the sidecar. A round is a batch of requests issued together. */
+export interface SidecarStats {
+    requests: number;
+    bytes: number;
+    rounds: number;
+}
+
+/** Bounds of a range query on a B-tree index. At most one lower and one upper bound. */
+export interface RangeBounds {
+    gt?: KeyValue;
+    gte?: KeyValue;
+    lt?: KeyValue;
+    lte?: KeyValue;
+}
+
+interface Idx extends SidecarIndexInfo {
+    pos: number;
+    kind: KeyKind;
+    offset: number;
+    length: number;
+    rootOffset: number;
+    rootLength: number;
+    height: number;
+    upperLength: number;
+    /** All internal pages, fetched once with one request. */
+    upper?: Promise<Uint8Array>;
+}
+
+type Bound = { key: Uint8Array; inclusive: boolean } | undefined;
+type Range = readonly [offset: number, length: number];
+
+class ArrayRangeClient implements RangeClient {
+    constructor(private bytes: Uint8Array) {}
+
+    async getRange(begin: number, length: number): Promise<ArrayBuffer> {
+        return this.bytes.slice(begin, begin + length).buffer as ArrayBuffer;
+    }
+}
+
+function toSafe(v: bigint, what: string): number {
+    if (v > BigInt(Number.MAX_SAFE_INTEGER)) fail(`${what} is too large`);
+    return Number(v);
+}
+
+function isRange(r: Range): boolean {
+    return Number.isSafeInteger(r[0]) && Number.isSafeInteger(r[1]) && r[0] >= 0 && r[1] >= 0 && r[1] <= MAX_READ;
+}
+
+function toBound(kind: KeyKind, value: KeyValue | undefined, inclusive: boolean): Bound {
+    return value === undefined ? undefined : { key: keyFromQuery(kind, value), inclusive };
+}
+
+/**
+ * Reads an index sidecar (`data.fgb.fgx`): B-tree indexes for equality and range queries and
+ * trigram indexes for substring queries. Results are feature offsets: byte offsets of features
+ * in the feature section of the data file, ascending, which the readers can fetch.
+ *
+ * Independent requests are issued together. The pages above the leaves of each index are
+ * fetched once and kept, so later lookups on the same index need one request for the leaf.
+ */
+export class SidecarReader {
+    private stats_: SidecarStats = { requests: 0, bytes: 0, rounds: 0 };
+
+    private constructor(
+        private client: RangeClient,
+        private prefix: Uint8Array,
+        private complete: boolean,
+        private blobStart: number,
+        private indexes_: Idx[],
+    ) {}
+
+    /**
+     * Open a sidecar. Takes one request if the directory fits in the first 4 KiB, otherwise two.
+     *
+     * The sidecar cannot be checked against the data file: keeping the two files in step is the
+     * responsibility of whoever publishes them. Indexes of unknown kinds are skipped.
+     *
+     * @param source URL, bytes or range client of the sidecar
+     * @param columns Columns of the data file header, which give the types of the indexed columns.
+     *   May be a promise so the data file header and the sidecar can be fetched together.
+     * @param nocache Disable caching, for URL sources
+     * @param headers Additional HTTP headers, for URL sources
+     * @param signal Abort the requests, for URL sources
+     */
+    static async open(
+        source: SidecarSource,
+        columns: ColumnMeta[] | null | Promise<ColumnMeta[] | null>,
+        nocache = false,
+        headers: HeadersInit = {},
+        signal?: AbortSignal,
+    ): Promise<SidecarReader> {
+        const client: RangeClient =
+            typeof source === 'string'
+                ? new HttpRangeClient(source, nocache, headers, signal)
+                : source instanceof Uint8Array
+                  ? new ArrayRangeClient(source)
+                  : source;
+        const stats: SidecarStats = { requests: 0, bytes: 0, rounds: 1 };
+        const [first, cols] = await Promise.all([client.getRange(0, OPEN_PREFIX, 'sidecar directory'), columns]);
+        let prefix = new Uint8Array(first);
+        stats.requests++;
+        stats.bytes += prefix.length;
+        if (prefix.length > OPEN_PREFIX) fail('the source ignored the range request');
+        if (prefix.length < 12 || !MAGIC.every((b, i) => prefix[i] === b)) {
+            fail('missing or unsupported sidecar magic bytes');
+        }
+        const dsize = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength).getUint32(8, true);
+        if (dsize < 8 || dsize > MAX_DIRECTORY) fail('illegal directory size');
+        const need = 12 + dsize;
+        let complete = prefix.length < OPEN_PREFIX;
+        if (prefix.length < need) {
+            if (complete) fail('truncated directory');
+            const more = new Uint8Array(
+                await client.getRange(prefix.length, need - prefix.length, 'sidecar directory'),
+            );
+            stats.requests++;
+            stats.rounds++;
+            stats.bytes += more.length;
+            if (more.length !== need - prefix.length) fail('truncated directory');
+            const joined = new Uint8Array(need);
+            joined.set(prefix);
+            joined.set(more, prefix.length);
+            prefix = joined;
+            complete = false;
+        }
+        const indexes = SidecarReader.parseDirectory(prefix.slice(8, need), dsize, cols ?? []);
+        const reader = new SidecarReader(client, prefix, complete, need, indexes);
+        reader.stats_ = stats;
+        return reader;
+    }
+
+    private static parseDirectory(buf: Uint8Array, dsize: number, columns: ColumnMeta[]): Idx[] {
+        const out: Idx[] = [];
+        try {
+            const dir = Directory.getSizePrefixedRootAsDirectory(new flatbuffers.ByteBuffer(buf));
+            const n = dir.indexesLength();
+            if (n > dsize) fail('invalid directory');
+            for (let i = 0; i < n; i++) {
+                const ix = dir.indexes(i);
+                if (!ix) fail('invalid directory');
+                if (ix.columnsLength() !== 1) continue;
+                const column = ix.columns(0);
+                const col = columns.find((c) => c.name === column);
+                if (!col) continue;
+                const t = ix.type();
+                const nm = ix.normalization();
+                let type: SidecarIndexType;
+                let kind: KeyKind | undefined;
+                if (t === IndexType.BTree && nm === Normalization.Exact) {
+                    type = 'btree';
+                    kind = keyKindForColumn(col.type);
+                } else if (t === IndexType.Trigram && nm === Normalization.SimpleCaseFold) {
+                    type = 'trigram';
+                    kind = col.type === ColumnType.String ? { kind: 'utf8' } : undefined;
+                } else {
+                    continue;
+                }
+                if (!kind) continue;
+                const length = toSafe(ix.length(), 'index length');
+                const rootOffset = toSafe(ix.rootOffset(), 'root offset');
+                const rootLength = toSafe(ix.rootLength(), 'root length');
+                const upperLength = toSafe(ix.upperLength(), 'upper length');
+                const height = ix.height();
+                // An index without pages (height 0) has nothing to check.
+                if (height > 0 && (rootLength === 0 || rootOffset + rootLength > length || upperLength > length)) {
+                    fail('index root outside the index blob');
+                }
+                out.push({
+                    pos: out.length,
+                    column,
+                    type,
+                    unique: ix.unique(),
+                    kind,
+                    offset: toSafe(ix.offset(), 'index offset'),
+                    length,
+                    rootOffset,
+                    rootLength,
+                    height,
+                    upperLength,
+                });
+            }
+        } catch (e) {
+            if (e instanceof Error && e.name === 'SidecarError') throw e;
+            return fail('invalid directory');
+        }
+        return out;
+    }
+
+    /** The indexes of this sidecar that this reader can use. */
+    get indexes(): readonly SidecarIndexInfo[] {
+        return this.indexes_.map(({ column, type, unique }) => ({ column, type, unique }));
+    }
+
+    get stats(): Readonly<SidecarStats> {
+        return { ...this.stats_ };
+    }
+
+    resetStats(): void {
+        this.stats_ = { requests: 0, bytes: 0, rounds: 0 };
+    }
+
+    hasBtree(column: string): boolean {
+        return this.find(column, 'btree') !== undefined;
+    }
+
+    hasTrigram(column: string): boolean {
+        return this.find(column, 'trigram') !== undefined;
+    }
+
+    private find(column: string, type: SidecarIndexType): Idx | undefined {
+        return this.indexes_.find((i) => i.column === column && i.type === type);
+    }
+
+    private require(column: string, type: SidecarIndexType): Idx {
+        const idx = this.find(column, type);
+        if (idx) return idx;
+        const have = this.indexes_.map((i) => `${i.column} (${i.type})`).join(', ') || 'none';
+        return fail(
+            `no ${type === 'btree' ? 'B-tree' : 'trigram'} index on column ${JSON.stringify(column)}; the sidecar has: ${have}`,
+        );
+    }
+
+    private async fetch(start: number, length: number): Promise<Uint8Array> {
+        const buf = new Uint8Array(await this.client.getRange(start, length, 'sidecar'));
+        if (buf.length !== length) fail('short read from the sidecar source');
+        this.stats_.requests++;
+        this.stats_.bytes += length;
+        return buf;
+    }
+
+    /**
+     * Read ranges relative to the blob section as one batch. Ranges inside the bytes read when
+     * opening cost nothing, and ranges closer together than `gap` share one request.
+     */
+    private async readMany(ranges: readonly Range[], gap = 0): Promise<Uint8Array[]> {
+        const out: Uint8Array[] = new Array(ranges.length);
+        const pending: { i: number; start: number; end: number }[] = [];
+        for (let i = 0; i < ranges.length; i++) {
+            if (!isRange(ranges[i])) fail('range read too large');
+            const [offset, length] = ranges[i];
+            const start = this.blobStart + offset;
+            const end = start + length;
+            if (length === 0) out[i] = new Uint8Array(0);
+            else if (end <= this.prefix.length) out[i] = this.prefix.subarray(start, end);
+            else if (this.complete) fail('range beyond the end of the sidecar');
+            else pending.push({ i, start, end });
+        }
+        pending.sort((a, b) => a.start - b.start);
+        const spans: { start: number; end: number; members: typeof pending }[] = [];
+        for (const p of pending) {
+            const last = spans[spans.length - 1];
+            if (last && p.start <= last.end + gap && Math.max(last.end, p.end) - last.start <= MAX_SPAN) {
+                last.end = Math.max(last.end, p.end);
+                last.members.push(p);
+            } else {
+                spans.push({ start: p.start, end: p.end, members: [p] });
+            }
+        }
+        // At most MAX_CONCURRENT requests at once; each group of them is one round.
+        for (let from = 0; from < spans.length; from += MAX_CONCURRENT) {
+            const group = spans.slice(from, from + MAX_CONCURRENT);
+            this.stats_.rounds++;
+            const bufs = await Promise.all(group.map((s) => this.fetch(s.start, s.end - s.start)));
+            group.forEach((s, k) => {
+                for (const m of s.members) out[m.i] = bufs[k].subarray(m.start - s.start, m.end - s.start);
+            });
+        }
+        return out;
+    }
+
+    /**
+     * Pages of an index, as ranges relative to its blob, in one batch. The internal pages are
+     * fetched once, with one request, and then served from memory.
+     */
+    private async pages(idx: Idx, pages: readonly Range[]): Promise<Uint8Array[]> {
+        const inside = ([o, l]: Range) => o + l <= idx.upperLength;
+        let upper: Uint8Array | undefined;
+        if (idx.upperLength > 0 && idx.upperLength <= UPPER_CACHE_MAX && pages.some(inside)) {
+            idx.upper ??= this.readMany([[idx.offset, idx.upperLength]]).then((r) => r[0]);
+            try {
+                upper = await idx.upper;
+            } catch (e) {
+                idx.upper = undefined;
+                throw e;
+            }
+        }
+        const out: Uint8Array[] = new Array(pages.length);
+        const rest: Range[] = [];
+        const slot: number[] = [];
+        pages.forEach((p, i) => {
+            if (upper && inside(p)) out[i] = upper.subarray(p[0], p[0] + p[1]);
+            else {
+                rest.push([idx.offset + p[0], p[1]]);
+                slot.push(i);
+            }
+        });
+        (await this.readMany(rest)).forEach((b, k) => {
+            out[slot[k]] = b;
+        });
+        return out;
+    }
+
+    /** Leaf entries for several keys, descending all keys together: one batch per level. */
+    private async pointEntries(idx: Idx, keys: Uint8Array[]): Promise<(LeafEntry | undefined)[]> {
+        const out: (LeafEntry | undefined)[] = new Array(keys.length).fill(undefined);
+        if (idx.height === 0) return out;
+        let cur: (Range | undefined)[] = keys.map(() => [idx.rootOffset, idx.rootLength] as Range);
+        for (let level = 1; level <= idx.height; level++) {
+            const pageIds = new Map<string, number>();
+            const pages: Range[] = [];
+            for (const c of cur) {
+                if (c && !pageIds.has(`${c[0]}:${c[1]}`)) {
+                    pageIds.set(`${c[0]}:${c[1]}`, pages.length);
+                    pages.push(c);
+                }
+            }
+            if (pages.length === 0) break;
+            const bufs = await this.pages(idx, pages);
+            if (level === idx.height) {
+                const parsed = bufs.map((b) => parseLeaf(b, idx.kind, idx.length));
+                cur.forEach((c, k) => {
+                    if (!c) return;
+                    const entries = parsed[pageIds.get(`${c[0]}:${c[1]}`) as number];
+                    const i = lowerBound(entries, idx.kind, keys[k]);
+                    if (i < entries.length && cmpKeys(idx.kind, entries[i].key, keys[k]) === 0) out[k] = entries[i];
+                });
+            } else {
+                const parsed = bufs.map((b) => parseInternal(b, idx.kind, idx.length));
+                cur = cur.map((c, k) => {
+                    if (!c) return undefined;
+                    const ch = parsed[pageIds.get(`${c[0]}:${c[1]}`) as number];
+                    const i = lastLe(ch, idx.kind, keys[k]);
+                    return i < 0 ? undefined : ([ch[i].offset, ch[i].length] as Range);
+                });
+            }
+        }
+        return out;
+    }
+
+    /** Feature offsets of several entries, with all posting lists fetched as one batch. */
+    private async entryLists(idx: Idx, entries: readonly LeafEntry[]): Promise<number[][]> {
+        const out: number[][] = new Array(entries.length);
+        const ranges: Range[] = [];
+        const slot: number[] = [];
+        entries.forEach((e, i) => {
+            if (e.inline !== undefined) out[i] = [e.inline];
+            else {
+                ranges.push([idx.offset + (e.listOffset as number), e.listLength as number]);
+                slot.push(i);
+            }
+        });
+        (await this.readMany(ranges, COALESCE_GAP)).forEach((b, k) => {
+            out[slot[k]] = decodeList(b, entries[slot[k]].count);
+        });
+        return out;
+    }
+
+    /**
+     * Feature offsets of all features whose column equals `value`, ascending.
+     * @throws if the column has no B-tree index or the value does not fit its type
+     */
+    async lookup(column: string, value: KeyValue): Promise<number[]> {
+        const idx = this.require(column, 'btree');
+        const key = keyFromQuery(idx.kind, value);
+        const [entry] = await this.pointEntries(idx, [key]);
+        return entry ? (await this.entryLists(idx, [entry]))[0] : [];
+    }
+
+    /**
+     * Feature offsets of all features whose column lies within the bounds, ascending.
+     * @throws if the column has no B-tree index or a value does not fit its type
+     */
+    async range(column: string, bounds: RangeBounds): Promise<number[]> {
+        const idx = this.require(column, 'btree');
+        if (bounds.gt !== undefined && bounds.gte !== undefined) fail('both gt and gte given');
+        if (bounds.lt !== undefined && bounds.lte !== undefined) fail('both lt and lte given');
+        const lo = toBound(idx.kind, bounds.gte ?? bounds.gt, bounds.gte !== undefined);
+        const hi = toBound(idx.kind, bounds.lte ?? bounds.lt, bounds.lte !== undefined);
+        if (idx.height === 0) return [];
+
+        const within = (key: Uint8Array): boolean => {
+            if (lo) {
+                const c = cmpKeys(idx.kind, key, lo.key);
+                if (c < 0 || (c === 0 && !lo.inclusive)) return false;
+            }
+            if (hi) {
+                const c = cmpKeys(idx.kind, key, hi.key);
+                if (c > 0 || (c === 0 && !hi.inclusive)) return false;
+            }
+            return true;
+        };
+
+        // One batch per level; the leaf pages of a range are consecutive and share requests.
+        let level: Range[] = [[idx.rootOffset, idx.rootLength]];
+        const entries: LeafEntry[] = [];
+        for (let lv = 1; lv <= idx.height && level.length > 0; lv++) {
+            const bufs = await this.pages(idx, level);
+            if (lv === idx.height) {
+                for (const b of bufs)
+                    for (const e of parseLeaf(b, idx.kind, idx.length)) if (within(e.key)) entries.push(e);
+                break;
+            }
+            const next: Range[] = [];
+            for (const b of bufs) {
+                const ch: ChildEntry[] = parseInternal(b, idx.kind, idx.length);
+                const first = lo ? Math.max(lastLe(ch, idx.kind, lo.key), 0) : 0;
+                const last = hi ? lastLe(ch, idx.kind, hi.key) : ch.length - 1;
+                for (let i = first; i <= last; i++) next.push([ch[i].offset, ch[i].length]);
+            }
+            level = next;
+        }
+
+        const out: number[] = [];
+        const lists: LeafEntry[] = [];
+        for (const e of entries) {
+            if (e.inline !== undefined) out.push(e.inline);
+            else lists.push(e);
+        }
+        for (const l of await this.entryLists(idx, lists)) for (const o of l) out.push(o);
+        out.sort((a, b) => a - b);
+        return out.filter((o, i) => i === 0 || o !== out[i - 1]);
+    }
+
+    /**
+     * Candidate feature offsets for a substring query on a String column with a trigram index,
+     * ascending, or undefined if the pattern has fewer than 3 code points so the index cannot
+     * be used. Candidates can be false positives: check the real predicate on each feature.
+     *
+     * All trigrams are looked up together, one batch per tree level. The rarest posting list is
+     * fetched first; further lists only while they are cheaper than the candidates they remove.
+     * @throws if the column has no trigram index
+     */
+    async substring(column: string, pattern: string): Promise<number[] | undefined> {
+        const idx = this.require(column, 'trigram');
+        if (caseFoldCodePoints(pattern).length < 3) return undefined;
+        const found = await this.pointEntries(idx, trigramKeys(pattern));
+        const entries: LeafEntry[] = [];
+        for (const e of found) {
+            if (!e) return [];
+            entries.push(e);
+        }
+        entries.sort((a, b) => a.count - b.count);
+        let cand = (await this.entryLists(idx, [entries[0]]))[0];
+        let next = 1;
+        while (next < entries.length && cand.length > 0) {
+            const batch: LeafEntry[] = [];
+            let worthwhile = true;
+            while (next < entries.length && batch.length < LIST_BATCH) {
+                if ((entries[next].listLength ?? 0) > cand.length * FEATURE_COST_BYTES) {
+                    worthwhile = false;
+                    break;
+                }
+                batch.push(entries[next++]);
+            }
+            for (const list of await this.entryLists(idx, batch)) cand = intersect(cand, list);
+            if (!worthwhile) break;
+        }
+        return cand;
+    }
+}
+
+/** Index of the first entry whose key is at least `key`. */
+function lowerBound(entries: LeafEntry[], kind: KeyKind, key: Uint8Array): number {
+    let lo = 0;
+    let hi = entries.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cmpKeys(kind, entries[mid].key, key) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}

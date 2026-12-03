@@ -52,7 +52,7 @@ export function deserialize(
 ): AsyncGenerator<FeatureLike> {
     const opts = options ?? {};
     const ctx: DeserializeContext = { ...opts, fromFeature: getFromFeatureFn(opts) };
-    if (typeof input === 'string' && !options?.rect && !options?.seekableZstd) {
+    if (typeof input === 'string' && !options?.rect && !options?.seekableZstd && !options?.where) {
         throw new Error('Invalid input type or missing rect for URL input');
     }
     return genericDeserialize(input, ctx) as AsyncGenerator<FeatureLike>;
