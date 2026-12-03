@@ -49,22 +49,38 @@ struct Idx {
 }
 
 /// Relative costs used to decide between using an index and scanning the data file. All costs
-/// are in bytes: reading a byte costs 1, and each request adds `request_bytes`, the amount of
-/// data that could have been transferred in the time a request takes.
+/// are in bytes: reading a byte costs 1, and each round of requests adds `request_bytes`, the
+/// amount of data that could have been transferred in the time a request takes. Up to
+/// `parallel` requests of a batch are in flight at once and share one round.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CostModel {
     pub request_bytes: f64,
+    /// Requests issued at the same time by the source, at least 1.
+    pub parallel: usize,
 }
 
 impl CostModel {
-    /// A remote file: a request costs as much as reading 64 KiB.
+    /// A remote file: a request costs as much as reading 64 KiB, 8 requests run at once.
     pub const REMOTE: CostModel = CostModel {
         request_bytes: 65_536.0,
+        parallel: 8,
     };
     /// A local file: a request costs as much as reading 512 bytes.
     pub const LOCAL: CostModel = CostModel {
         request_bytes: 512.0,
+        parallel: 1,
     };
+    /// Requests cost nothing, so only bytes count.
+    pub const FREE: CostModel = CostModel {
+        request_bytes: 0.0,
+        parallel: 1,
+    };
+
+    /// Features closer together than this many bytes are read with one request: the extra
+    /// bytes cost less than a request.
+    pub fn merge_gap(&self) -> u64 {
+        (self.request_bytes / self.parallel.max(1) as f64) as u64
+    }
 }
 
 impl Default for CostModel {
@@ -547,6 +563,45 @@ impl<R: RangeRead> SidecarReader<R> {
         Ok(())
     }
 
+    /// Bytes requested past the start of a feature, beyond the 4 byte size prefix, so that one
+    /// request usually covers the whole feature. A feature that is longer needs a second
+    /// request, so the tail is generous when requests are expensive and small when they are
+    /// cheap.
+    fn tail(&self) -> u64 {
+        let cap = self.costs.request_bytes.max(self.avg_feature);
+        (2.0 * self.avg_feature).min(cap).clamp(64.0, 65_536.0) as u64
+    }
+
+    /// How candidate features should be read, matching the planner's cost estimate.
+    pub fn fetch_config(&self) -> FetchConfig {
+        FetchConfig {
+            merge_gap: self.costs.merge_gap(),
+            tail: self.tail(),
+            max_span: 4 * 1024 * 1024,
+            parallel: self.costs.parallel.max(1),
+        }
+    }
+
+    /// Estimated cost of reading `c` features spread evenly over the data file with a
+    /// [`RangeFeatureFetcher`]. Features closer together than the merge gap share a request,
+    /// so the cost approaches that of reading the whole file as `c` grows.
+    pub fn estimate_fetch_cost(&self, c: f64) -> f64 {
+        if c <= 0.0 {
+            return 0.0;
+        }
+        let n = self.features.max(1) as f64;
+        let a = self.avg_feature;
+        let tail = self.tail() as f64;
+        let gap = self.costs.merge_gap() as f64;
+        let spacing = (n * a / c).max(a);
+        // Chance that the gap to the next candidate is too large to merge (exponential gaps).
+        let groups = (c * (-(gap + tail) / spacing).exp()).max(1.0).min(c);
+        let bytes = c * a + groups * tail + (c - groups) * spacing.min(gap + tail);
+        let bytes = bytes.min(n * a + groups * tail);
+        let rounds = (groups / self.costs.parallel.max(1) as f64).ceil();
+        rounds * self.costs.request_bytes + bytes
+    }
+
     /// Look up the trigrams of a substring pattern, without fetching any posting list, and
     /// report what the index knows: whether the pattern is usable and how many candidates
     /// there can be at most.
@@ -604,8 +659,7 @@ impl<R: RangeRead> SidecarReader<R> {
         }
         let n = self.features.max(1) as f64;
         let req = self.costs.request_bytes;
-        let feature_cost = req + self.avg_feature;
-        let scan_cost = n * self.avg_feature;
+        let scan_cost = n * self.avg_feature + req;
         let mut cand = self.entry_lists(&idx, &entries[..1])?.remove(0);
         let mut next = 1;
         while next < entries.len() && !cand.is_empty() {
@@ -613,7 +667,8 @@ impl<R: RangeRead> SidecarReader<R> {
             let mut end = next;
             while end < entries.len() && end - next < LIST_BATCH {
                 let e = &entries[end];
-                let saved = c * (1.0 - (e.count as f64 / n).min(1.0)) * feature_cost;
+                let after = c * (e.count as f64 / n).min(1.0);
+                let saved = self.estimate_fetch_cost(c) - self.estimate_fetch_cost(after);
                 let cost = list_len(e) as f64 + if end == next { req } else { 0.0 };
                 if saved <= cost {
                     break;
@@ -628,7 +683,7 @@ impl<R: RangeRead> SidecarReader<R> {
             }
             next = end;
         }
-        if cand.len() as f64 * feature_cost >= scan_cost {
+        if self.estimate_fetch_cost(cand.len() as f64) >= scan_cost {
             return Ok(None);
         }
         Ok(Some(cand))
@@ -733,5 +788,198 @@ impl<D: Read + Seek> FeatureFetcher<D> {
         crate::feature_generated::size_prefixed_root_as_feature(&self.fbs.feature_buf)?;
         self.reads += 1;
         Ok(&self.fbs)
+    }
+}
+
+/// How a [`RangeFeatureFetcher`] groups and reads features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchConfig {
+    /// Features whose offsets are at most this far apart (after the tail) share one request.
+    pub merge_gap: u64,
+    /// Bytes requested past the offset of the last feature of a group.
+    pub tail: u64,
+    /// Upper bound for the size of one request.
+    pub max_span: u64,
+    /// Requests handed to the source at once, at least 1.
+    pub parallel: usize,
+}
+
+impl Default for FetchConfig {
+    fn default() -> Self {
+        FetchConfig {
+            merge_gap: 8192,
+            tail: 1024,
+            max_span: 4 * 1024 * 1024,
+            parallel: 8,
+        }
+    }
+}
+
+/// Reads many features of a data file by their feature offsets through a [`RangeRead`]
+/// source, for example HTTP range requests.
+///
+/// Offsets are sorted and grouped: features close together are read with one request, and
+/// independent requests are handed to the source in batches. A feature longer than the bytes
+/// requested for its group is read again with one more request.
+pub struct RangeFeatureFetcher<R: RangeRead> {
+    src: R,
+    section_start: u64,
+    fbs: FgbFeature,
+    cfg: FetchConfig,
+    stats: Stats,
+    /// Number of features read.
+    pub reads: u64,
+}
+
+impl<R: RangeRead> RangeFeatureFetcher<R> {
+    /// Open a data file: one request for the header (4 KiB are requested first).
+    pub fn open(mut src: R, cfg: FetchConfig) -> Result<Self> {
+        let mut stats = Stats::default();
+        let mut buf = src.read_range(0, OPEN_PREFIX)?;
+        stats.requests += 1;
+        stats.rounds += 1;
+        stats.bytes += buf.len() as u64;
+        if buf.len() < 12 || !check_magic_bytes(&buf[..8]) {
+            return Err(Error::MissingMagicBytes);
+        }
+        let hsize = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+        if !(8..=HEADER_MAX_BUFFER_SIZE).contains(&hsize) {
+            return Err(Error::IllegalHeaderSize(hsize));
+        }
+        let need = 12 + hsize;
+        if buf.len() < need {
+            let more = src.read_range(buf.len() as u64, (need - buf.len()) as u64)?;
+            stats.requests += 1;
+            stats.rounds += 1;
+            stats.bytes += more.len() as u64;
+            buf.extend(more);
+            if buf.len() < need {
+                return fail("truncated header");
+            }
+        }
+        buf.truncate(need);
+        let header_buf = buf[8..].to_vec();
+        let header = size_prefixed_root_as_header(&header_buf)?;
+        let (count, node) = (header.features_count() as usize, header.index_node_size());
+        let index = if node > 0 && count > 0 {
+            crate::packed_r_tree::PackedRTree::index_size(count, node) as u64
+        } else {
+            0
+        };
+        Ok(Self {
+            src,
+            section_start: need as u64 + index,
+            fbs: FgbFeature {
+                header_buf,
+                feature_buf: Vec::new(),
+            },
+            cfg,
+            stats,
+            reads: 0,
+        })
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.stats = Stats::default();
+        self.reads = 0;
+    }
+
+    fn read_batch(&mut self, ranges: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        let got = self.src.read_ranges(ranges)?;
+        if got.len() != ranges.len() {
+            return fail("source returned the wrong number of ranges");
+        }
+        self.stats.rounds += 1;
+        for g in &got {
+            self.stats.requests += 1;
+            self.stats.bytes += g.len() as u64;
+        }
+        Ok(got)
+    }
+
+    fn load(&mut self, bytes: &[u8]) -> Result<()> {
+        self.fbs.feature_buf.clear();
+        self.fbs.feature_buf.extend_from_slice(bytes);
+        crate::feature_generated::size_prefixed_root_as_feature(&self.fbs.feature_buf)?;
+        self.reads += 1;
+        Ok(())
+    }
+
+    /// Call `f(offset, feature)` for each distinct offset (relative to the feature section).
+    /// Features read in the first round come in ascending offset order, followed by any that
+    /// needed a second request.
+    pub fn get_many(
+        &mut self,
+        offsets: &[u64],
+        mut f: impl FnMut(u64, &FgbFeature) -> Result<()>,
+    ) -> Result<()> {
+        let mut offs = offsets.to_vec();
+        offs.sort_unstable();
+        offs.dedup();
+        let cfg = self.cfg;
+        let parallel = cfg.parallel.max(1);
+        // (start, end, first index, end index) of each group.
+        let mut groups: Vec<(u64, u64, usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < offs.len() {
+            let start = offs[i];
+            let mut end = start.saturating_add(cfg.tail);
+            let mut j = i + 1;
+            while j < offs.len()
+                && offs[j] <= end.saturating_add(cfg.merge_gap)
+                && offs[j].saturating_add(cfg.tail) - start <= cfg.max_span
+            {
+                end = end.max(offs[j].saturating_add(cfg.tail));
+                j += 1;
+            }
+            groups.push((start, end, i, j));
+            i = j;
+        }
+        let mut retry: Vec<(u64, u64)> = Vec::new();
+        for chunk in groups.chunks(parallel) {
+            let ranges: Vec<(u64, u64)> = chunk
+                .iter()
+                .map(|g| (self.section_start.saturating_add(g.0), g.1 - g.0))
+                .collect();
+            let bufs = self.read_batch(&ranges)?;
+            for (g, buf) in chunk.iter().zip(&bufs) {
+                for &off in &offs[g.2..g.3] {
+                    let pos = (off - g.0) as usize;
+                    let Some(sb) = buf.get(pos..pos + 4) else {
+                        return fail("feature offset beyond the end of the file");
+                    };
+                    let size = u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]) as usize;
+                    if size > FEATURE_MAX_BUFFER_SIZE {
+                        return fail("feature larger than the buffer budget");
+                    }
+                    match buf.get(pos..pos + 4 + size) {
+                        Some(b) => {
+                            self.load(b)?;
+                            f(off, &self.fbs)?;
+                        }
+                        None => retry.push((off, 4 + size as u64)),
+                    }
+                }
+            }
+        }
+        for chunk in retry.chunks(parallel) {
+            let ranges: Vec<(u64, u64)> = chunk
+                .iter()
+                .map(|&(o, l)| (self.section_start.saturating_add(o), l))
+                .collect();
+            let bufs = self.read_batch(&ranges)?;
+            for (&(off, len), buf) in chunk.iter().zip(&bufs) {
+                if buf.len() as u64 != len {
+                    return fail("feature runs past the end of the file");
+                }
+                self.load(buf)?;
+                f(off, &self.fbs)?;
+            }
+        }
+        Ok(())
     }
 }

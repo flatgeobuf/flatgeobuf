@@ -214,7 +214,7 @@ fn main() -> Res<()> {
         let decided = if cand.is_some() { "index" } else { "scan" };
         println!("  default (remote) costs choose: {decided}");
         if cand.is_none() {
-            r.set_cost_model(CostModel { request_bytes: 0.0 });
+            r.set_cost_model(CostModel::FREE);
             cand = r.substring("name", pat)?;
             r.set_cost_model(CostModel::default());
         }
@@ -301,5 +301,95 @@ fn main() -> Res<()> {
         "substring \"ox street 17\" without concurrent requests: {} sequential round trips",
         seq.stats().requests
     );
+
+    // Candidate features over HTTP: one request per feature, or grouped and batched.
+    println!(
+        "\nend to end over HTTP, sidecar plus data file (requests / sequential rounds / bytes):"
+    );
+    let (daddr, dhits) = serve(data.clone());
+    let (saddr, shits) = serve(sc.clone());
+    for pat in ["kamiren", "ox street 17", "Berhan", "street 3"] {
+        let mut sr = SidecarReader::open(
+            HttpRange {
+                addr: saddr.clone(),
+                parallel: true,
+            },
+            &mut Cursor::new(&data),
+        )?;
+        sr.set_cost_model(CostModel::FREE);
+        let Some(cand) = sr.substring("name", pat)? else {
+            continue;
+        };
+        let sidecar_requests = sr.stats().requests;
+        let lp = pat.to_lowercase();
+        let matches = |f: &flatgeobuf::FgbFeature| {
+            f.property::<String>("name")
+                .map(|n| n.to_lowercase().contains(&lp))
+                .unwrap_or(false)
+        };
+
+        // One request per candidate, as before.
+        let before = dhits.load(Ordering::SeqCst);
+        let mut one = RangeFeatureFetcher::open(
+            HttpRange {
+                addr: daddr.clone(),
+                parallel: false,
+            },
+            FetchConfig {
+                merge_gap: 0,
+                tail: 4096,
+                max_span: 1 << 20,
+                parallel: 1,
+            },
+        )?;
+        let mut hits_one = 0;
+        for &o in &cand {
+            one.get_many(&[o], |_, f| {
+                hits_one += usize::from(matches(f));
+                Ok(())
+            })?;
+        }
+        let one_requests = dhits.load(Ordering::SeqCst) - before;
+
+        // Grouped and batched, with the settings that the cost models imply.
+        for (name, cost) in [("remote", CostModel::REMOTE), ("local", CostModel::LOCAL)] {
+            sr.set_cost_model(cost);
+            let cfg = sr.fetch_config();
+            let before = dhits.load(Ordering::SeqCst);
+            let mut f = RangeFeatureFetcher::open(
+                HttpRange {
+                    addr: daddr.clone(),
+                    parallel: true,
+                },
+                cfg,
+            )?;
+            f.reset_stats();
+            let mut hits_b = 0;
+            let t = Instant::now();
+            f.get_many(&cand, |_, ft| {
+                hits_b += usize::from(matches(ft));
+                Ok(())
+            })?;
+            let st = f.stats();
+            assert_eq!(hits_b, hits_one);
+            let actual = st.rounds as f64 * cost.request_bytes + st.bytes as f64;
+            let est = sr.estimate_fetch_cost(cand.len() as f64);
+            println!(
+                "{pat:?} {} cand: {name} fetch: {} requests / {} rounds / {} bytes; cost estimate {:.0} vs actual {:.0} ({:+.0}%) in {:?}",
+                cand.len(),
+                dhits.load(Ordering::SeqCst) - before,
+                st.rounds,
+                st.bytes,
+                est,
+                actual,
+                (est / actual - 1.0) * 100.0,
+                t.elapsed()
+            );
+        }
+        println!(
+            "{pat:?}: one request per candidate: {one_requests} requests / {one_requests} rounds (sidecar: {sidecar_requests} requests)"
+        );
+    }
+    let _ = shits;
     Ok(())
 }

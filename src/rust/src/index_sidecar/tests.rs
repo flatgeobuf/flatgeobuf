@@ -213,7 +213,7 @@ fn trigram_candidates_are_a_superset_and_exact_after_check() {
     let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
     let mut r = open(&sc, &data);
     // Requests are free, so the planner always prefers the index over a scan.
-    r.set_cost_model(CostModel { request_bytes: 0.0 });
+    r.set_cost_model(CostModel::FREE);
     let all = scan(&data);
     let folded = |s: &str| super::codec::case_fold(s);
     let pats = [
@@ -226,8 +226,13 @@ fn trigram_candidates_are_a_superset_and_exact_after_check() {
         "a #0",
         "mega #02999",
     ];
+    let mut used_index = 0;
     for pat in pats {
-        let cand = r.substring("name", pat).unwrap().unwrap();
+        // The planner scans when a pattern matches most features; nothing to check then.
+        let Some(cand) = r.substring("name", pat).unwrap() else {
+            continue;
+        };
+        used_index += 1;
         let exp: Vec<u64> = all
             .iter()
             .filter(|x| folded(&x.2).contains(&folded(pat)))
@@ -248,6 +253,11 @@ fn trigram_candidates_are_a_superset_and_exact_after_check() {
             .collect();
         assert_eq!(checked, exp, "{pat:?}");
     }
+    assert!(
+        used_index >= 5,
+        "only {used_index} of {} patterns used the index",
+        pats.len()
+    );
     assert!(r.substring("name", "ab").unwrap().is_none());
     assert!(r.substring("name", "\u{c4}\u{e4}").unwrap().is_none());
 }
@@ -427,7 +437,7 @@ fn open_is_one_request_and_trigram_lookups_are_batched() {
     let mut r = SidecarReader::open(src, &mut Cursor::new(&data)).unwrap();
     assert_eq!(calls.get(), (1, 0), "open needs one read");
     assert_eq!(r.stats().requests, 1);
-    r.set_cost_model(CostModel { request_bytes: 0.0 });
+    r.set_cost_model(CostModel::FREE);
     // A multi-trigram substring query descends all keys together: a few batches, however
     // many trigrams the pattern has.
     r.reset_stats();
@@ -505,13 +515,136 @@ fn planner_chooses_between_index_and_scan() {
 }
 
 #[test]
-fn remote_costs_scan_small_files_and_free_requests_use_the_index() {
+fn planner_scans_when_everything_matches_and_uses_the_index_for_one_candidate() {
     let data = build(&rows(100), true);
     let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
     let mut r = open(&sc, &data);
-    // One request costs as much as reading 64 KiB, more than the whole feature section
-    // of 100 small features.
-    assert!(r.substring("name", "#00042").unwrap().is_none());
-    r.set_cost_model(CostModel { request_bytes: 0.0 });
+    // "#000" occurs in every name: reading all features one group at a time costs more than
+    // scanning them, with remote and with free requests.
+    assert!(r.substring("name", "#000").unwrap().is_none());
+    r.set_cost_model(CostModel::FREE);
+    assert!(r.substring("name", "#000").unwrap().is_none());
+    // One candidate is cheaper than the whole feature section either way.
     assert!(r.substring("name", "#00042").unwrap().is_some());
+    r.set_cost_model(CostModel::REMOTE);
+    assert!(r.substring("name", "#00042").unwrap().is_some());
+}
+
+/// A source over an in-memory file that records the ranges it was asked for.
+struct Recording {
+    data: Vec<u8>,
+    log: std::rc::Rc<std::cell::RefCell<Vec<(u64, u64)>>>,
+}
+
+impl RangeRead for Recording {
+    fn read_range(&mut self, offset: u64, len: u64) -> crate::Result<Vec<u8>> {
+        self.log.borrow_mut().push((offset, len));
+        let s = (offset as usize).min(self.data.len());
+        let e = (s + len as usize).min(self.data.len());
+        Ok(self.data[s..e].to_vec())
+    }
+}
+
+#[test]
+fn range_fetcher_matches_the_plain_fetcher() {
+    let rs = rows(3000);
+    let data = build(&rs, true);
+    let all = scan(&data);
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let src = Recording {
+        data: data.clone(),
+        log: log.clone(),
+    };
+    let cfg = FetchConfig {
+        merge_gap: 2048,
+        tail: 256,
+        max_span: 1 << 20,
+        parallel: 4,
+    };
+    let mut f = RangeFeatureFetcher::open(src, cfg).unwrap();
+    assert_eq!(
+        log.borrow().len(),
+        1,
+        "open reads the header in one request"
+    );
+
+    // Every 7th feature, given out of order and with a duplicate.
+    let mut want: Vec<u64> = all.iter().step_by(7).map(|x| x.0).collect();
+    want.reverse();
+    want.push(want[0]);
+    let mut got = Vec::new();
+    f.get_many(&want, |off, feat| {
+        got.push((off, feat.property::<i32>("id").unwrap()));
+        Ok(())
+    })
+    .unwrap();
+    let mut exp: Vec<(u64, i32)> = all.iter().step_by(7).map(|x| (x.0, x.1)).collect();
+    got.sort();
+    exp.sort();
+    assert_eq!(got, exp);
+    // Nearby features share requests: far fewer requests than features.
+    let requests = f.stats().requests - 1;
+    assert!(requests * 4 < exp.len() as u64, "{requests} requests");
+    assert_eq!(f.stats().rounds - 1, requests.div_ceil(4));
+}
+
+#[test]
+fn range_fetcher_rereads_features_longer_than_the_tail() {
+    let data = build(&rows(50), false);
+    let all = scan(&data);
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let src = Recording {
+        data: data.clone(),
+        log: log.clone(),
+    };
+    // A tail of 8 bytes is shorter than any feature, so every feature needs a second read.
+    let cfg = FetchConfig {
+        merge_gap: 0,
+        tail: 8,
+        max_span: 1 << 20,
+        parallel: 1,
+    };
+    let mut f = RangeFeatureFetcher::open(src, cfg).unwrap();
+    let offs = [all[3].0, all[30].0];
+    let mut ids = Vec::new();
+    f.get_many(&offs, |_, feat| {
+        ids.push(feat.property::<i32>("id").unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ids, vec![all[3].1, all[30].1]);
+    assert_eq!(f.stats().requests, 1 + 2 + 2);
+}
+
+#[test]
+fn range_fetcher_rejects_bad_offsets() {
+    let data = build(&rows(20), true);
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut f = RangeFeatureFetcher::open(
+        Recording {
+            data: data.clone(),
+            log,
+        },
+        FetchConfig::default(),
+    )
+    .unwrap();
+    let past_end = data.len() as u64 + 100;
+    assert!(f.get_many(&[past_end], |_, _| Ok(())).is_err());
+    // An offset in the middle of a feature reads garbage and must fail, not panic.
+    let _ = f.get_many(&[1], |_, _| Ok(()));
+    let _ = f.get_many(&[u64::MAX], |_, _| Ok(()));
+}
+
+#[test]
+fn merge_gap_follows_the_cost_model() {
+    assert_eq!(CostModel::FREE.merge_gap(), 0);
+    assert_eq!(CostModel::LOCAL.merge_gap(), 512);
+    assert_eq!(CostModel::REMOTE.merge_gap(), 8192);
+    let data = build(&rows(100), true);
+    let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
+    let r = open(&sc, &data);
+    let cfg = r.fetch_config();
+    assert_eq!(cfg.merge_gap, 8192);
+    assert_eq!(cfg.parallel, 8);
+    assert!((64..=65_536).contains(&cfg.tail), "{}", cfg.tail);
 }
