@@ -207,11 +207,16 @@ fn main() -> Res<()> {
     ] {
         r.reset_stats();
         let t = Instant::now();
+        let plan = r.plan_substring("name", pat)?;
+        println!("  plan for {pat:?}: {plan:?}");
+        r.reset_stats();
+        r.set_cost_model(CostModel { request_bytes: 0.0 });
         let cand = r.substring("name", pat)?;
+        r.set_cost_model(CostModel::default());
         let el = t.elapsed();
         let st = r.stats();
         match cand {
-            None => println!("substring {pat:?}: pattern too short, scan needed"),
+            None => println!("substring {pat:?}: planner chose a scan (or pattern too short)"),
             Some(c) => {
                 let lp = pat.to_lowercase();
                 let hits = c

@@ -212,6 +212,8 @@ fn trigram_candidates_are_a_superset_and_exact_after_check() {
     let data = build(&rs, true);
     let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
     let mut r = open(&sc, &data);
+    // Requests are free, so the planner always prefers the index over a scan.
+    r.set_cost_model(CostModel { request_bytes: 0.0 });
     let all = scan(&data);
     let folded = |s: &str| super::codec::case_fold(s);
     let pats = [
@@ -425,6 +427,7 @@ fn open_is_one_request_and_trigram_lookups_are_batched() {
     let mut r = SidecarReader::open(src, &mut Cursor::new(&data)).unwrap();
     assert_eq!(calls.get(), (1, 0), "open needs one read");
     assert_eq!(r.stats().requests, 1);
+    r.set_cost_model(CostModel { request_bytes: 0.0 });
     // A multi-trigram substring query descends all keys together: a few batches, however
     // many trigrams the pattern has.
     r.reset_stats();
@@ -457,4 +460,58 @@ fn short_reads_are_rejected() {
     if let Ok(mut r) = SidecarReader::open(Short(sc), &mut Cursor::new(&data)) {
         assert!(r.range("grp", Bound::Unbounded, Bound::Unbounded).is_err());
     }
+}
+
+#[test]
+fn planner_chooses_between_index_and_scan() {
+    let rs = rows(20_000);
+    let data = build(&rs, true);
+    let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
+    let mut r = open(&sc, &data);
+    r.set_cost_model(CostModel::LOCAL);
+
+    assert_eq!(
+        r.plan_substring("name", "ab").unwrap(),
+        SubstringPlan::TooShort
+    );
+    assert_eq!(
+        r.plan_substring("name", "zzzq").unwrap(),
+        SubstringPlan::NoMatch
+    );
+    assert_eq!(r.substring("name", "zzzq").unwrap(), Some(Vec::new()));
+
+    // A selective pattern uses the index.
+    match r.plan_substring("name", "#12345").unwrap() {
+        SubstringPlan::Lookup { max_candidates, .. } => assert!(max_candidates < 200),
+        p => panic!("{p:?}"),
+    }
+    let all = scan(&data);
+    let cand = r.substring("name", "#12345").unwrap().unwrap();
+    let exp: Vec<u64> = all
+        .iter()
+        .filter(|x| x.2.contains("#12345"))
+        .map(|x| x.0)
+        .collect();
+    assert_eq!(exp.len(), 1);
+    assert!(exp.iter().all(|o| cand.contains(o)));
+
+    // " #1" occurs in half of all names, so scanning is cheaper than reading them one by one.
+    assert!(r.substring("name", " #1").unwrap().is_none());
+
+    // Planning fetches no posting list: only tree pages.
+    r.reset_stats();
+    r.plan_substring("name", "alpha beta").unwrap();
+    assert!(r.stats().bytes < 100_000, "{:?}", r.stats());
+}
+
+#[test]
+fn remote_costs_scan_small_files_and_free_requests_use_the_index() {
+    let data = build(&rows(100), true);
+    let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
+    let mut r = open(&sc, &data);
+    // One request costs as much as reading 64 KiB, more than the whole feature section
+    // of 100 small features.
+    assert!(r.substring("name", "#00042").unwrap().is_none());
+    r.set_cost_model(CostModel { request_bytes: 0.0 });
+    assert!(r.substring("name", "#00042").unwrap().is_some());
 }

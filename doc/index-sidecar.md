@@ -191,6 +191,11 @@ Query for a substring:
    MAY skip lists. Each entry gives the `count` and the byte length of its list
    before the list is fetched, so a reader can stop once fetching another list
    would cost more than reading the remaining candidate features.
+   The counts of the trigrams of one pattern bound the number of candidates but
+   do not predict it, because the trigrams of a word occur together. A reader
+   that compares the index with scanning the data file SHOULD therefore decide
+   from the candidate count after fetching the rarest list, not from the counts
+   alone.
 4. Read each candidate feature and evaluate the actual predicate.
 
 The index serves case sensitive and case insensitive (SimpleCaseFold) substring

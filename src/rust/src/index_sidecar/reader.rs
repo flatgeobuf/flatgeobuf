@@ -17,9 +17,6 @@ pub use std::ops::Bound;
 const MAX_DIRECTORY: u64 = 16 * 1024 * 1024;
 /// Posting lists closer together than this are fetched with one request.
 const COALESCE_GAP: u64 = 4096;
-/// A substring query stops fetching posting lists once this few candidates remain, because
-/// reading the candidate features is cheaper than reading more lists.
-const SKIP_BELOW: usize = 32;
 /// Bytes requested first when opening, so the directory usually arrives in one request.
 const OPEN_PREFIX: u64 = 4096;
 /// Internal pages are kept in memory when they take at most this many bytes.
@@ -51,6 +48,53 @@ struct Idx {
     height: u8,
 }
 
+/// Relative costs used to decide between using an index and scanning the data file. All costs
+/// are in bytes: reading a byte costs 1, and each request adds `request_bytes`, the amount of
+/// data that could have been transferred in the time a request takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CostModel {
+    pub request_bytes: f64,
+}
+
+impl CostModel {
+    /// A remote file: a request costs as much as reading 64 KiB.
+    pub const REMOTE: CostModel = CostModel {
+        request_bytes: 65_536.0,
+    };
+    /// A local file: a request costs as much as reading 512 bytes.
+    pub const LOCAL: CostModel = CostModel {
+        request_bytes: 512.0,
+    };
+}
+
+impl Default for CostModel {
+    fn default() -> Self {
+        CostModel::REMOTE
+    }
+}
+
+/// What is known about a substring query before any posting list is fetched.
+///
+/// The lists of the trigrams of one pattern are strongly correlated (the trigrams of a word
+/// occur together), so their sizes bound the number of candidates but cannot predict it: the
+/// rarest list can be many times longer than the final intersection. The decision between the
+/// index and a scan is therefore made by [`SidecarReader::substring`] from the real candidate
+/// count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SubstringPlan {
+    /// The pattern has fewer than 3 code points, so the trigram index cannot be used.
+    TooShort,
+    /// A trigram of the pattern is not in the index: no feature can match.
+    NoMatch,
+    /// The index can answer the query.
+    Lookup {
+        /// Upper bound of the candidates: the count of the rarest trigram.
+        max_candidates: u64,
+        /// Bytes of the rarest posting list, which is always fetched.
+        first_list_bytes: u64,
+    },
+}
+
 pub struct SidecarReader<R: RangeRead> {
     src: R,
     prefix: Vec<u8>,
@@ -58,6 +102,9 @@ pub struct SidecarReader<R: RangeRead> {
     blob_start: u64,
     indexes: Vec<Idx>,
     stats: Stats,
+    features: u64,
+    avg_feature: f64,
+    costs: CostModel,
 }
 
 fn head_and_header<D: Read + Seek>(data: &mut D) -> Result<(Vec<u8>, u64)> {
@@ -84,8 +131,19 @@ impl<R: RangeRead> SidecarReader<R> {
     /// The sidecar cannot be checked against the data file: keeping the two files in step is
     /// up to the caller. Indexes of unknown kinds are skipped.
     pub fn open<D: Read + Seek>(mut src: R, data: &mut D) -> Result<Self> {
-        let (head, _) = head_and_header(data)?;
+        let (head, data_size) = head_and_header(data)?;
         let header = size_prefixed_root_as_header(&head[8..])?;
+        let features = header.features_count();
+        let node = header.index_node_size();
+        let rtree = if node > 0 && features > 0 {
+            crate::packed_r_tree::PackedRTree::index_size(features as usize, node) as u64
+        } else {
+            0
+        };
+        let feature_bytes = data_size.saturating_sub(head.len() as u64 + rtree);
+        let avg_feature = feature_bytes
+            .checked_div(features)
+            .map_or(1.0, |b| b.max(1) as f64);
         let types: Vec<(String, ColumnType)> = header
             .columns()
             .map(|c| {
@@ -171,7 +229,15 @@ impl<R: RangeRead> SidecarReader<R> {
             blob_start: 12 + dsize,
             indexes,
             stats,
+            features,
+            avg_feature,
+            costs: CostModel::default(),
         })
+    }
+
+    /// Set the costs used by the planner. The default is [`CostModel::REMOTE`].
+    pub fn set_cost_model(&mut self, costs: CostModel) {
+        self.costs = costs;
     }
 
     pub fn stats(&self) -> Stats {
@@ -481,49 +547,98 @@ impl<R: RangeRead> SidecarReader<R> {
         Ok(())
     }
 
+    /// Look up the trigrams of a substring pattern, without fetching any posting list, and
+    /// report what the index knows: whether the pattern is usable and how many candidates
+    /// there can be at most.
+    pub fn plan_substring(&mut self, column: &str, pattern: &str) -> Result<SubstringPlan> {
+        let Some(idx) = self.find(column, IndexType::Trigram) else {
+            return fail(format!("no trigram index on {column:?}"));
+        };
+        Ok(self.plan_substring_inner(&idx, pattern)?.0)
+    }
+
+    fn plan_substring_inner(
+        &mut self,
+        idx: &Idx,
+        pattern: &str,
+    ) -> Result<(SubstringPlan, Vec<LeafEntry>)> {
+        let folded = case_fold(pattern);
+        if folded.chars().count() < 3 {
+            return Ok((SubstringPlan::TooShort, Vec::new()));
+        }
+        let mut entries = Vec::new();
+        for found in self.point_entries(idx, &trigrams(&folded))? {
+            match found {
+                Some(e) => entries.push(e),
+                None => return Ok((SubstringPlan::NoMatch, Vec::new())),
+            }
+        }
+        entries.sort_by_key(|e| e.count);
+        let plan = SubstringPlan::Lookup {
+            max_candidates: entries.first().map_or(0, |e| e.count),
+            first_list_bytes: entries.first().map_or(0, list_len),
+        };
+        Ok((plan, entries))
+    }
+
     /// Candidate feature offsets for a substring query on a String column with a trigram
-    /// index, ascending. Candidates must be checked against the real predicate. Returns
-    /// `None` if the pattern has fewer than 3 code points, so the index cannot be used.
+    /// index, ascending. Candidates must be checked against the real predicate.
     ///
-    /// All trigrams are looked up together, one batch per tree level. Posting lists are then
-    /// fetched rarest first, one list and then batches of a few, until few candidates remain.
+    /// Returns `None` if the index should not be used: the pattern has fewer than 3 code
+    /// points, or reading the candidates costs more than scanning the data file (see
+    /// [`CostModel`]). A pattern that cannot match returns an empty list.
+    ///
+    /// All trigrams are looked up together, one batch per tree level. The rarest posting
+    /// list is fetched first. Each further list is fetched only if the candidates it is
+    /// expected to remove are worth more than the cost of reading it. The decision to scan is
+    /// made from the real number of candidates after that.
     pub fn substring(&mut self, column: &str, pattern: &str) -> Result<Option<Vec<u64>>> {
         let Some(idx) = self.find(column, IndexType::Trigram) else {
             return fail(format!("no trigram index on {column:?}"));
         };
-        let folded = case_fold(pattern);
-        if folded.chars().count() < 3 {
-            return Ok(None);
+        let (plan, entries) = self.plan_substring_inner(&idx, pattern)?;
+        match plan {
+            SubstringPlan::TooShort => return Ok(None),
+            SubstringPlan::NoMatch => return Ok(Some(Vec::new())),
+            SubstringPlan::Lookup { .. } => {}
         }
-        let grams = trigrams(&folded);
-        let mut entries = Vec::new();
-        for found in self.point_entries(&idx, &grams)? {
-            match found {
-                Some(e) => entries.push(e),
-                None => return Ok(Some(Vec::new())),
+        let n = self.features.max(1) as f64;
+        let req = self.costs.request_bytes;
+        let feature_cost = req + self.avg_feature;
+        let scan_cost = n * self.avg_feature;
+        let mut cand = self.entry_lists(&idx, &entries[..1])?.remove(0);
+        let mut next = 1;
+        while next < entries.len() && !cand.is_empty() {
+            let c = cand.len() as f64;
+            let mut end = next;
+            while end < entries.len() && end - next < LIST_BATCH {
+                let e = &entries[end];
+                let saved = c * (1.0 - (e.count as f64 / n).min(1.0)) * feature_cost;
+                let cost = list_len(e) as f64 + if end == next { req } else { 0.0 };
+                if saved <= cost {
+                    break;
+                }
+                end += 1;
             }
-        }
-        entries.sort_by_key(|e| e.count);
-        let mut cand: Option<Vec<u64>> = None;
-        let mut next = 0;
-        while next < entries.len() {
-            if cand.as_ref().is_some_and(|c| c.len() <= SKIP_BELOW) {
+            if end == next {
                 break;
             }
-            let take = if cand.is_none() { 1 } else { LIST_BATCH };
-            let end = (next + take).min(entries.len());
             for list in self.entry_lists(&idx, &entries[next..end])? {
-                cand = Some(match cand {
-                    None => list,
-                    Some(c) => intersect(&c, &list),
-                });
+                cand = intersect(&cand, &list);
             }
             next = end;
-            if cand.as_ref().is_some_and(Vec::is_empty) {
-                break;
-            }
         }
-        Ok(Some(cand.unwrap_or_default()))
+        if cand.len() as f64 * feature_cost >= scan_cost {
+            return Ok(None);
+        }
+        Ok(Some(cand))
+    }
+}
+
+fn list_len(e: &LeafEntry) -> u64 {
+    match e.loc {
+        Loc::Inline(_) => 0,
+        Loc::List { length, .. } => length,
     }
 }
 
