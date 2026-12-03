@@ -53,6 +53,10 @@ yocalhost = "0.5.0"
 name = "index_sidecar_bench"
 required-features = ["index-sidecar"]
 
+[[example]]
+name = "index_sidecar_write"
+required-features = ["index-sidecar"]
+
 [[bench]]
 name = "read"
 harness = false

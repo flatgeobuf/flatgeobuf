@@ -39,6 +39,63 @@ the `Content-Range` response header for cross-origin requests.
 When using a prebuilt browser bundle, serve the generated `zstd.wasm` file next
 to the bundle.
 
+## Attribute indexes (experimental)
+
+A FlatGeobuf file can have an index sidecar next to it, `data.fgb.fgx`, which
+holds B-tree indexes for equality and range queries and trigram indexes for
+substring search. The format is a draft, see [doc/index-sidecar.md](../../doc/index-sidecar.md).
+With a sidecar, a query fetches only the index pages it needs and the matching
+features, instead of reading the whole file.
+
+```ts
+import { geojson } from 'flatgeobuf';
+
+// The sidecar is read from the URL of the file with `.fgx` appended.
+const features = geojson.deserialize('https://example.com/parcels.fgb', {
+    where: {
+        STATE: { eq: 'TX' },
+        NAME: { contains: 'wash' }, // ignores case
+        AREA: { gte: 1000, lt: 5000 },
+    },
+    // Optional: also filter spatially. Needs a spatial index in the data file.
+    rect: { minX: -106.88, minY: 36.75, maxX: -101.11, maxY: 41.24 },
+});
+for await (const feature of features) console.log(feature.properties);
+```
+
+- A column in `where` takes `eq`, or `contains`, or bounds (`gt` or `gte`, and `lt` or `lte`).
+  All conditions must hold. A condition that is not understood throws, it is never ignored.
+- `eq` and the bounds need a B-tree index on that column, `contains` a trigram index. The error
+  for a missing index lists the indexes the sidecar has.
+- Values: numbers for integer and float columns (`bigint` for 64 bit values beyond 2^53),
+  booleans, strings, and strings or `Date` for DateTime columns.
+- `contains` ignores case by Unicode simple case folding; pass `caseSensitive: true` to compare
+  exactly. Patterns shorter than 3 characters cannot use the index. They are checked on the
+  features that another condition or `rect` selected.
+- `sidecar` gives another location: a URL, the sidecar bytes, or a range client. It is required
+  when the input is a byte array.
+- The `id` of a feature is its byte offset in the feature section, and the order of features is
+  not defined. A stream input is not supported.
+- The sidecar is not checked against the data file. Rebuild it whenever the file changes.
+
+The lower level `SidecarReader` returns the offsets of the matching features without reading
+them:
+
+```ts
+import { generic, SidecarReader } from 'flatgeobuf';
+
+const { columns } = await generic.readMetadata('https://example.com/parcels.fgb');
+const sidecar = await SidecarReader.open('https://example.com/parcels.fgb.fgx', columns);
+const offsets = await sidecar.lookup('PARCEL_ID', 2345);
+const inRange = await sidecar.range('AREA', { gte: 1000, lt: 5000 });
+const candidates = await sidecar.substring('NAME', 'wash'); // undefined if too short
+```
+
+Build a sidecar with the Rust example `index_sidecar_write`:
+
+    cargo run --release --features index-sidecar --example index_sidecar_write -- \
+        parcels.fgb parcels.fgb.fgx unique:PARCEL_ID btree:AREA trigram:NAME
+
 ### Testing the examples locally.
 
 The examples are hard coded to pull in the publicly released artifact.

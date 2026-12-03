@@ -8,10 +8,48 @@ import type { HeaderMeta } from './header-meta.js';
 import { fromByteBuffer } from './header-meta.js';
 import { calcTreeSize, DEFAULT_NODE_SIZE, NODE_ITEM_BYTE_LEN, type Rect, streamSearch } from './packedrtree.js';
 
-interface FeatureWithId {
+export interface FeatureWithId {
     id: number;
     feature: Feature;
 }
+
+/**
+ * A feature found by a search: its offset in the feature section, its index, and its length in
+ * bytes or null if it is not known (the last feature of an indexed file, or any feature found
+ * through an attribute index).
+ */
+export type FeatureHit = [offset: number, index: number, length: number | null];
+
+/** Length assumed for a feature of unknown length, so one request usually reads a whole feature. */
+const ESTIMATED_FEATURE_LENGTH = 2048;
+/** Requests for features found through an attribute index are not larger than this. */
+const MAX_BATCH_SPAN = 4 * 1024 * 1024;
+/**
+ * Features found through an attribute index are read with one request if they are closer together
+ * than this. They are scattered over the file, so a larger gap would read mostly unwanted bytes.
+ */
+const ATTRIBUTE_HIT_GAP = 8 * 1024;
+/** Requests for features found through an attribute index that are in flight at once. */
+const MAX_CONCURRENT_BATCHES = 8;
+
+export interface ReadHitsOptions {
+    /** Length to assume for a hit of unknown length. The default, 4, reads only the size prefix. */
+    unknownLength?: number;
+    /** Do not merge features into a request larger than this many bytes. */
+    maxBatchSpan?: number;
+    /** Merge features that are at most this many bytes apart. Default: `Config.extraRequestThreshold()`. */
+    maxGap?: number;
+    /** Requests in flight at once. */
+    maxConcurrent?: number;
+}
+
+/** How to read features found through an attribute index. */
+export const ATTRIBUTE_HIT_OPTIONS: ReadHitsOptions = {
+    unknownLength: ESTIMATED_FEATURE_LENGTH,
+    maxBatchSpan: MAX_BATCH_SPAN,
+    maxGap: ATTRIBUTE_HIT_GAP,
+    maxConcurrent: MAX_CONCURRENT_BATCHES,
+};
 
 export interface RangeClient {
     getRange(begin: number, length: number, purpose: string): Promise<ArrayBuffer>;
@@ -44,11 +82,26 @@ export class HttpReader {
     // Fetch the header, preparing the reader to read Feature data.
     //
     // and potentially some opportunistic fetching of the index.
-    static async open(url: string, nocache: boolean, headers: HeadersInit = {}): Promise<HttpReader> {
-        return HttpReader.openSource(new HttpRangeClient(url, nocache, headers), nocache, headers);
+    static async open(
+        url: string,
+        nocache: boolean,
+        headers: HeadersInit = {},
+        requireIndex = true,
+    ): Promise<HttpReader> {
+        return HttpReader.openSource(new HttpRangeClient(url, nocache, headers), nocache, headers, requireIndex);
     }
 
-    static async openSource(rangeClient: RangeClient, nocache = false, headers: HeadersInit = {}): Promise<HttpReader> {
+    /**
+     * @param requireIndex Fail unless the file has a spatial index. Pass false to read features by
+     *   offset (for example with an attribute index sidecar); then the top of the spatial index is
+     *   not prefetched and `selectBbox` fails for a file without a spatial index.
+     */
+    static async openSource(
+        rangeClient: RangeClient,
+        nocache = false,
+        headers: HeadersInit = {},
+        requireIndex = true,
+    ): Promise<HttpReader> {
         // In reality, the header is probably less than half this size, but
         // better to overshoot and fetch an extra kb rather than have to issue
         // a second request.
@@ -78,9 +131,11 @@ export class HttpReader {
             return result;
         })();
 
-        const minReqLength = assumedHeaderLength + assumedIndexLength;
+        // Without a required spatial index the top of it is not worth fetching.
+        const prefetchIndexLength = requireIndex ? assumedIndexLength : 0;
+        const minReqLength = assumedHeaderLength + prefetchIndexLength;
         console.debug(
-            `fetching header. minReqLength: ${minReqLength} (assumedHeaderLength: ${assumedHeaderLength}, assumedIndexLength: ${assumedIndexLength})`,
+            `fetching header. minReqLength: ${minReqLength} (assumedHeaderLength: ${assumedHeaderLength}, assumedIndexLength: ${prefetchIndexLength})`,
         );
 
         {
@@ -107,21 +162,34 @@ export class HttpReader {
         const bytes = await headerClient.getRange(
             magicbytes.length,
             SIZE_PREFIX_LEN + headerLength,
-            SIZE_PREFIX_LEN + headerLength + assumedIndexLength,
+            SIZE_PREFIX_LEN + headerLength + prefetchIndexLength,
             'header',
         );
         const bb = new flatbuffers.ByteBuffer(new Uint8Array(bytes));
         const header = fromByteBuffer(bb);
 
-        if (header.indexNodeSize === 0) throw new Error('No index found, cannot read features filtered by bbox');
+        if (requireIndex && header.indexNodeSize === 0) {
+            throw new Error('No index found, cannot read features filtered by bbox');
+        }
 
-        const indexLength = calcTreeSize(header.featuresCount, header.indexNodeSize);
+        // Features follow the header directly in a file without a spatial index. When the index is
+        // required, an indexed file always gets its size computed, as before.
+        const indexLength =
+            header.indexNodeSize > 0 && (requireIndex || header.featuresCount > 0)
+                ? calcTreeSize(header.featuresCount, header.indexNodeSize)
+                : 0;
 
         console.debug('completed: opening http reader');
         return new HttpReader(headerClient, header, headerLength, indexLength, nocache, headers);
     }
 
-    async *selectBbox(rect: Rect): AsyncGenerator<FeatureWithId, void, unknown> {
+    /**
+     * Search the spatial index: the features inside `rect`, without reading them.
+     * Hits are in the order of the index.
+     */
+    async searchBbox(rect: Rect): Promise<FeatureHit[]> {
+        if (this.header.indexNodeSize === 0) throw new Error('No index found, cannot read features filtered by bbox');
+
         // Read R-Tree index and build filter for features within bbox
         const lengthBeforeTree = this.lengthBeforeTree();
 
@@ -131,29 +199,57 @@ export class HttpReader {
             return bufferedClient.getRange(lengthBeforeTree + offsetIntoTree, size, minReqLength, 'index');
         };
 
-        const batches: [number, number, number][][] = [];
-        let currentBatch: [number, number, number][] = [];
-        for await (const searchResult of streamSearch(
+        const hits: FeatureHit[] = [];
+        for await (const [featureOffset, featureIdx, featureLength] of streamSearch(
             this.header.featuresCount,
             this.header.indexNodeSize,
             rect,
             readNode,
         )) {
-            const [featureOffset, featureIdx] = searchResult;
-            let [, , featureLength] = searchResult;
-            if (!featureLength) {
-                console.debug('final feature');
-                // Normally we get the feature length by subtracting between
-                // adjacent nodes from the index, which we can't do for the
-                // _very_ last feature in a dataset.
-                //
-                // We could *guess* the size, but we'd risk overshooting the length,
-                // which will cause some webservers to return HTTP 416: Unsatisfiable range
-                //
-                // So instead we fetch only the final features byte length, stored in the
-                // first 4 bytes.
-                featureLength = 4;
-            }
+            hits.push([featureOffset, featureIdx, featureLength]);
+        }
+        this.headerClient.logUsage('header+index');
+        return hits;
+    }
+
+    async *selectBbox(rect: Rect): AsyncGenerator<FeatureWithId, void, unknown> {
+        yield* this.readHits(await this.searchBbox(rect));
+    }
+
+    /**
+     * Read the features at the given offsets (relative to the start of the feature section), for
+     * example found through an attribute index sidecar. Works without a spatial index.
+     *
+     * The `id` of a feature found this way is its offset: its position among the features is not
+     * known without reading the spatial index. At most {@link MAX_CONCURRENT_BATCHES} requests are
+     * in flight and no request is larger than {@link MAX_BATCH_SPAN}, except for a single feature.
+     */
+    async *selectOffsets(offsets: readonly number[]): AsyncGenerator<FeatureWithId, void, unknown> {
+        const sorted = [...new Set(offsets)].sort((a, b) => a - b);
+        const hits: FeatureHit[] = sorted.map((offset) => [offset, offset, null]);
+        yield* this.readHits(hits, ATTRIBUTE_HIT_OPTIONS);
+    }
+
+    /**
+     * Read features found by a search. Hits must be in ascending offset order. Neighbouring
+     * features are read with one request. Features are yielded as they arrive, so the results of
+     * different requests may be intermixed.
+     */
+    async *readHits(hits: readonly FeatureHit[], options: ReadHitsOptions = {}): AsyncGenerator<FeatureWithId> {
+        // For a hit without a length: the last feature of an indexed file (whose length cannot be
+        // derived from its neighbour in the index) or any hit of an attribute index.
+        //
+        // We could *guess* the size for the final feature, but we'd risk overshooting the
+        // length, which will cause some webservers to return HTTP 416: Unsatisfiable range.
+        // So by default we fetch only the final features byte length, stored in the first 4 bytes.
+        const { unknownLength = 4, maxBatchSpan = Number.POSITIVE_INFINITY } = options;
+        const maxGap = options.maxGap ?? Config.global.extraRequestThreshold();
+        const maxConcurrent = options.maxConcurrent ?? Number.POSITIVE_INFINITY;
+
+        const batches: [number, number, number][][] = [];
+        let currentBatch: [number, number, number][] = [];
+        for (const [featureOffset, featureIdx, hitLength] of hits) {
+            const featureLength = hitLength || unknownLength;
 
             if (currentBatch.length === 0) {
                 currentBatch.push([featureOffset, featureLength, featureIdx]);
@@ -162,7 +258,8 @@ export class HttpReader {
 
             const prevFeature = currentBatch[currentBatch.length - 1];
             const gap = featureOffset - (prevFeature[0] + prevFeature[1]);
-            if (gap > Config.global.extraRequestThreshold()) {
+            const span = featureOffset + featureLength - currentBatch[0][0];
+            if (gap > maxGap || span > maxBatchSpan) {
                 console.debug(`Pushing new feature batch, since gap ${gap} was too large`);
                 batches.push(currentBatch);
                 currentBatch = [];
@@ -170,18 +267,39 @@ export class HttpReader {
 
             currentBatch.push([featureOffset, featureLength, featureIdx]);
         }
-        this.headerClient.logUsage('header+index');
         if (currentBatch.length > 0) {
             batches.push(currentBatch);
         }
 
-        const promises: AsyncGenerator<FeatureWithId, void, unknown>[] = batches.flatMap(
-            (batch: [number, number, number][]) => this.readFeatureBatch(batch, this.nocache),
-        );
+        // Fetch the batches concurrently, yielding features as they become available, meaning the
+        // results may be intermixed.
+        const estimated = unknownLength !== 4;
+        const readers = batches.map((batch) => this.readFeatureBatchOrRetry(batch, estimated));
+        for (let i = 0; i < readers.length; i += maxConcurrent) {
+            yield* Repeater.merge(readers.slice(i, i + maxConcurrent));
+        }
+    }
 
-        // Fetch all batches concurrently, yielding features as they become
-        // available, meaning the results may be intermixed.
-        yield* Repeater.merge(promises);
+    /**
+     * Like `readFeatureBatch`, but if the request fails before the first feature, as a strict server
+     * can when an estimated length reaches past the end of the file, retry with only the length of
+     * the last feature.
+     */
+    private async *readFeatureBatchOrRetry(
+        batch: [number, number, number][],
+        estimated: boolean,
+    ): AsyncGenerator<FeatureWithId, void, unknown> {
+        let yielded = 0;
+        try {
+            for await (const f of this.readFeatureBatch(batch, this.nocache)) {
+                yielded++;
+                yield f;
+            }
+        } catch (e) {
+            if (!estimated || yielded > 0) throw e;
+            const safe = batch.map((b, i): [number, number, number] => (i === batch.length - 1 ? [b[0], 4, b[2]] : b));
+            yield* this.readFeatureBatch(safe, this.nocache);
+        }
     }
 
     lengthBeforeTree(): number {

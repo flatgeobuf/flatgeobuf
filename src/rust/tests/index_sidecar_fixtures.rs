@@ -1,0 +1,53 @@
+//! The index sidecar fixtures in test/data (read by the TypeScript tests) must be what the
+//! current writer produces. Regenerate them with script/gen_fgx_fixtures.sh.
+#![cfg(feature = "index-sidecar")]
+
+use flatgeobuf::index_sidecar::{IndexSpec, write_sidecar};
+use std::fs::File;
+
+fn check(name: &str, specs: &[IndexSpec]) {
+    let data = File::open(format!("../../test/data/{name}")).unwrap();
+    let mut out = Vec::new();
+    write_sidecar(data, specs, &mut out).unwrap();
+    let fixture = std::fs::read(format!("../../test/data/{name}.fgx")).unwrap();
+    assert!(
+        out == fixture,
+        "test/data/{name}.fgx is out of date, run script/gen_fgx_fixtures.sh"
+    );
+}
+
+#[test]
+fn fixtures_match_the_writer() {
+    check(
+        "countries.fgb",
+        &[
+            IndexSpec::unique_btree("id"),
+            IndexSpec::btree("name"),
+            IndexSpec::trigram("name"),
+        ],
+    );
+    check(
+        "UScounties.fgb",
+        &[
+            IndexSpec::unique_btree("FIPS"),
+            IndexSpec::btree("STATE"),
+            IndexSpec::trigram("NAME"),
+        ],
+    );
+    check(
+        "poly00.fgb",
+        &[
+            IndexSpec::btree("EAS_ID"),
+            IndexSpec::btree("AREA"),
+            IndexSpec::trigram("PRFEDEA"),
+        ],
+    );
+    let all = [
+        "byte", "ubyte", "bool", "short", "ushort", "int", "uint", "long", "ulong", "float",
+        "double", "string",
+    ];
+    let mut specs: Vec<IndexSpec> = all.iter().map(|c| IndexSpec::btree(c)).collect();
+    specs.push(IndexSpec::trigram("string"));
+    specs.push(IndexSpec::btree("datetime"));
+    check("alldatatypes.fgb", &specs);
+}

@@ -3,8 +3,9 @@ export type { CrsMeta } from './crs-meta.js';
 export { Column } from './flat-geobuf/column.js';
 export { Feature } from './flat-geobuf/feature.js';
 export { Geometry } from './flat-geobuf/geometry.js';
+export type { Condition, KeyValue, RangeBounds, SidecarSource, Where } from './generic.js';
 export * as generic from './generic.js';
-
+export { SidecarError, SidecarReader } from './generic.js';
 export * as geojson from './geojson.js';
 export type { HeaderMeta } from './header-meta.js';
 export * as ol from './ol.js';
