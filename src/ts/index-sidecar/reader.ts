@@ -137,16 +137,18 @@ export class SidecarReader {
      *   May be a promise so the data file header and the sidecar can be fetched together.
      * @param nocache Disable caching, for URL sources
      * @param headers Additional HTTP headers, for URL sources
+     * @param signal Abort the requests, for URL sources
      */
     static async open(
         source: SidecarSource,
         columns: ColumnMeta[] | null | Promise<ColumnMeta[] | null>,
         nocache = false,
         headers: HeadersInit = {},
+        signal?: AbortSignal,
     ): Promise<SidecarReader> {
         const client: RangeClient =
             typeof source === 'string'
-                ? new HttpRangeClient(source, nocache, headers)
+                ? new HttpRangeClient(source, nocache, headers, signal)
                 : source instanceof Uint8Array
                   ? new ArrayRangeClient(source)
                   : source;

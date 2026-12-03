@@ -29,6 +29,7 @@ async function openSidecar(
             header.then((h) => h.columns),
             ctx.nocache ?? false,
             ctx.headers ?? {},
+            ctx.signal,
         );
     } catch (e) {
         if (e instanceof SidecarError) throw e;
@@ -60,13 +61,13 @@ export async function* deserializeWhere(input: Uint8Array | string, ctx: Deseria
         sidecar = await openSidecar(ctx, undefined, Promise.resolve(ar.header));
     } else if (ctx.seekableZstd) {
         const { SeekableZstdReader } = await import('../seekable-zstd.js');
-        const source = await SeekableZstdReader.open(input, nocache, headers);
+        const source = await SeekableZstdReader.open(input, nocache, headers, undefined, ctx.signal);
         const hr = await HttpReader.openSource(source, nocache, headers, rect !== undefined);
         reader = hr;
         sidecar = await openSidecar(ctx, undefined, Promise.resolve(hr.header));
     } else {
         // The data file header and the sidecar directory are fetched together.
-        const opening = HttpReader.open(input, nocache, headers, rect !== undefined);
+        const opening = HttpReader.open(input, nocache, headers, ctx.signal, rect !== undefined);
         const [hr, sc] = await Promise.all([
             opening,
             openSidecar(

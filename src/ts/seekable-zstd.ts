@@ -1,3 +1,4 @@
+import type { DeserializeOptions } from './generic/deserialize.js';
 import type { RangeClient } from './http-reader.js';
 
 const SEEK_TABLE_MAGIC = 0x184d2a5e;
@@ -14,6 +15,8 @@ interface SeekFrame {
     decompressedSize: number;
 }
 
+type RangeRequest = Pick<DeserializeOptions, 'headers' | 'nocache' | 'signal'>;
+
 type ZstdCodec = typeof import('@bokuweb/zstd-wasm');
 let codecReady: Promise<ZstdCodec> | undefined;
 
@@ -27,8 +30,7 @@ function loadCodec(wasmUrl?: string): Promise<ZstdCodec> {
 
 export class SeekableZstdReader implements RangeClient {
     private readonly source: Uint8Array | string;
-    private readonly nocache: boolean;
-    private readonly headers: HeadersInit;
+    private readonly request: RangeRequest;
     private readonly wasmUrl?: string;
     private readonly fileSize: number;
     private readonly frames: SeekFrame[];
@@ -40,16 +42,14 @@ export class SeekableZstdReader implements RangeClient {
         fileSize: number,
         frames: SeekFrame[],
         decompressedSize: number,
-        nocache: boolean,
-        headers: HeadersInit,
+        request: RangeRequest,
         wasmUrl?: string,
     ) {
         this.source = source;
         this.fileSize = fileSize;
         this.frames = frames;
         this.decompressedSize = decompressedSize;
-        this.nocache = nocache;
-        this.headers = headers;
+        this.request = request;
         this.wasmUrl = wasmUrl;
     }
 
@@ -58,8 +58,10 @@ export class SeekableZstdReader implements RangeClient {
         nocache = false,
         headers: HeadersInit = {},
         wasmUrl?: string,
+        signal?: AbortSignal,
     ): Promise<SeekableZstdReader> {
-        const tail = await readCompressedSuffix(input, SEEK_TABLE_FOOTER_SIZE, nocache, headers);
+        const request = { headers, nocache, signal };
+        const tail = await readCompressedSuffix(input, SEEK_TABLE_FOOTER_SIZE, request);
         const { fileSize } = tail;
         if (fileSize < SEEK_TABLE_HEADER_SIZE + SEEK_TABLE_FOOTER_SIZE) {
             throw new Error('Invalid seekable Zstandard file: missing seek table');
@@ -94,9 +96,7 @@ export class SeekableZstdReader implements RangeClient {
         const tableFrame =
             tableStart >= 0
                 ? tail.bytes.subarray(tableStart)
-                : new Uint8Array(
-                      await readCompressedRange(input, tableOffset, tableLength, fileSize, nocache, headers),
-                  );
+                : new Uint8Array(await readCompressedRange(input, tableOffset, tableLength, fileSize, request));
         if (tableFrame.byteLength !== tableLength) {
             throw new Error('Invalid seekable Zstandard file: incomplete seek table');
         }
@@ -142,7 +142,7 @@ export class SeekableZstdReader implements RangeClient {
             throw new Error('Invalid seekable Zstandard file: frame sizes do not match seek table offset');
         }
 
-        return new SeekableZstdReader(input, fileSize, frames, decompressedOffset, nocache, headers, wasmUrl);
+        return new SeekableZstdReader(input, fileSize, frames, decompressedOffset, request, wasmUrl);
     }
 
     async getRange(begin: number, length: number, _purpose: string): Promise<ArrayBuffer> {
@@ -196,8 +196,7 @@ export class SeekableZstdReader implements RangeClient {
                         frame.compressedOffset,
                         frame.compressedSize,
                         this.fileSize,
-                        this.nocache,
-                        this.headers,
+                        this.request,
                     ),
                 );
                 const { decompress } = await loadCodec(this.wasmUrl);
@@ -218,21 +217,24 @@ export class SeekableZstdReader implements RangeClient {
     }
 }
 
+function fetchRange(url: string, range: string, request: RangeRequest): Promise<Response> {
+    const headers = new Headers(request.headers);
+    headers.set('Range', range);
+    if (request.nocache) headers.set('Cache-Control', 'no-cache, no-store');
+    return fetch(url, { headers, signal: request.signal });
+}
+
 async function readCompressedSuffix(
     source: Uint8Array | string,
     length: number,
-    nocache: boolean,
-    headers: HeadersInit,
+    request: RangeRequest,
 ): Promise<{ bytes: Uint8Array; fileSize: number; start: number }> {
     if (source instanceof Uint8Array) {
         const start = Math.max(source.byteLength - length, 0);
         return { bytes: source.subarray(start), fileSize: source.byteLength, start };
     }
 
-    const requestHeaders = new Headers(headers);
-    requestHeaders.set('Range', `bytes=-${length}`);
-    if (nocache) requestHeaders.set('Cache-Control', 'no-cache, no-store');
-    const response = await fetch(source, { headers: requestHeaders });
+    const response = await fetchRange(source, `bytes=-${length}`, request);
     if (response.status !== 206) throw new Error(`Server must support byte ranges (received HTTP ${response.status})`);
     const contentRange = response.headers.get('Content-Range');
     const match = contentRange?.match(/^bytes (\d+)-(\d+)\/(\d+)$/);
@@ -260,8 +262,7 @@ async function readCompressedRange(
     start: number,
     length: number,
     fileSize: number,
-    nocache: boolean,
-    headers: HeadersInit,
+    request: RangeRequest,
 ): Promise<ArrayBuffer> {
     if (start < 0 || length < 0 || start + length > fileSize) throw new RangeError('Invalid compressed byte range');
     if (source instanceof Uint8Array) {
@@ -269,10 +270,7 @@ async function readCompressedRange(
         return new Uint8Array(source.subarray(start, start + length)).buffer;
     }
 
-    const requestHeaders = new Headers(headers);
-    requestHeaders.set('Range', `bytes=${start}-${start + length - 1}`);
-    if (nocache) requestHeaders.set('Cache-Control', 'no-cache, no-store');
-    const response = await fetch(source, { headers: requestHeaders });
+    const response = await fetchRange(source, `bytes=${start}-${start + length - 1}`, request);
     if (response.status !== 206) throw new Error(`Server must support byte ranges (received HTTP ${response.status})`);
     const contentRange = response.headers.get('Content-Range');
     if (contentRange !== `bytes ${start}-${start + length - 1}/${fileSize}`) {

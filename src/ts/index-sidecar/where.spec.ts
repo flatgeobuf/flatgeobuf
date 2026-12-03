@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import sirv from 'sirv';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DeserializeOptions } from '../generic/deserialize.js';
 import { deserialize as genericDeserialize } from '../generic.js';
 import type { IGeoJsonFeature } from '../geojson/feature.js';
@@ -312,6 +312,43 @@ describe('validation of where', () => {
         bad({ a: { contains: 5 } }, /needs a string/);
         bad({ a: { eq: 1, caseSensitive: true } }, /only applies to contains/);
         bad({ a: { contains: 'abc', caseSensitive: 'yes' } }, /must be a boolean/);
+    });
+});
+
+describe('cancellation', () => {
+    it('passes the signal to the requests for the data file and the sidecar', async () => {
+        const seen: (AbortSignal | null | undefined)[] = [];
+        const controller = new AbortController();
+        const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, options) => {
+            seen.push(options?.signal);
+            return new Promise<Response>((_resolve, reject) => {
+                options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true });
+            });
+        });
+        try {
+            const first = deserialize('https://example.org/a.fgb', {
+                where: { id: { eq: 'FRA' } },
+                signal: controller.signal,
+            }).next();
+            await vi.waitFor(() => expect(seen.length).toBe(2));
+            expect(seen.every((s) => s === controller.signal)).toBe(true);
+            controller.abort(new Error('moved'));
+            await expect(first).rejects.toBe(controller.signal.reason);
+        } finally {
+            spy.mockRestore();
+        }
+    });
+
+    it('stops between features', async () => {
+        const controller = new AbortController();
+        const it = deserialize(bytes('countries.fgb'), {
+            where: { name: { gte: 'A' } },
+            sidecar: bytes('countries.fgb.fgx'),
+            signal: controller.signal,
+        });
+        expect((await it.next()).done).toBe(false);
+        controller.abort();
+        await expect(it.next()).rejects.toBe(controller.signal.reason);
     });
 });
 
