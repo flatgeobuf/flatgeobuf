@@ -89,7 +89,9 @@ Both index types use the same static tree.
 - `upper_length` is the combined size of all internal pages, which together form
   the first `upper_length` bytes of the blob. It is 0 if the root is a leaf.
 - A page is `u32 n` followed by `n` entries. `n` is at least 1.
-- The target page size is 8 KiB. An entry larger than the target is allowed.
+- Writers SHOULD target a page size of 8 to 16 KiB; the examples use 8 KiB. Page
+  sizes are not stored, and readers MUST NOT assume one. An entry larger than the
+  target is allowed.
   Internal pages MUST hold at least 2 entries, except the last page of a level.
 - Each key appears in exactly one leaf entry.
 - The reader starts at the root page, given by `root_offset` and `root_length`.
@@ -186,7 +188,9 @@ Query for a substring:
 2. Look up its trigrams, which can be done together (see the reading strategy in
    section 7). A missing trigram means there is no match.
 3. Intersect posting lists, preferably starting with the lowest `count`. A reader
-   MAY skip lists.
+   MAY skip lists. Each entry gives the `count` and the byte length of its list
+   before the list is fetched, so a reader can stop once fetching another list
+   would cost more than reading the remaining candidate features.
 4. Read each candidate feature and evaluate the actual predicate.
 
 The index serves case sensitive and case insensitive (SimpleCaseFold) substring
