@@ -210,9 +210,14 @@ fn main() -> Res<()> {
         let plan = r.plan_substring("name", pat)?;
         println!("  plan for {pat:?}: {plan:?}");
         r.reset_stats();
-        r.set_cost_model(CostModel { request_bytes: 0.0 });
-        let cand = r.substring("name", pat)?;
-        r.set_cost_model(CostModel::default());
+        let mut cand = r.substring("name", pat)?;
+        let decided = if cand.is_some() { "index" } else { "scan" };
+        println!("  default (remote) costs choose: {decided}");
+        if cand.is_none() {
+            r.set_cost_model(CostModel { request_bytes: 0.0 });
+            cand = r.substring("name", pat)?;
+            r.set_cost_model(CostModel::default());
+        }
         let el = t.elapsed();
         let st = r.stats();
         match cand {
