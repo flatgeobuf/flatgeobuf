@@ -10,7 +10,6 @@ use crate::header_generated::{ColumnType, size_prefixed_root_as_header};
 use crate::properties_reader::FgbFeature;
 use crate::{FEATURE_MAX_BUFFER_SIZE, HEADER_MAX_BUFFER_SIZE, check_magic_bytes};
 use std::cmp::Ordering;
-use std::io::{Read, Seek, SeekFrom};
 
 pub use std::ops::Bound;
 
@@ -123,31 +122,61 @@ pub struct SidecarReader<R: RangeRead> {
     costs: CostModel,
 }
 
-fn head_and_header<D: Read + Seek>(data: &mut D) -> Result<(Vec<u8>, u64)> {
-    let size = data.seek(SeekFrom::End(0))?;
-    data.seek(SeekFrom::Start(0))?;
-    let mut head = [0u8; 12];
-    data.read_exact(&mut head)?;
-    if !check_magic_bytes(&head[..8]) {
+/// Check the start of a data file and return the bytes through the end of the header: the
+/// magic bytes, the size prefix and the header.
+fn header_prefix(buf: &[u8]) -> Result<&[u8]> {
+    if buf.len() < 12 || !check_magic_bytes(&buf[..8]) {
         return Err(Error::MissingMagicBytes);
     }
-    let hsize = u32::from_le_bytes([head[8], head[9], head[10], head[11]]) as usize;
+    let hsize = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
     if !(8..=HEADER_MAX_BUFFER_SIZE).contains(&hsize) {
         return Err(Error::IllegalHeaderSize(hsize));
     }
-    let mut all = head.to_vec();
-    all.resize(12 + hsize, 0);
-    data.read_exact(&mut all[12..])?;
-    Ok((all, size))
+    buf.get(..12 + hsize)
+        .ok_or_else(|| Error::IndexSidecar("truncated data file header".into()))
+}
+
+fn read_header_counted<R: RangeRead>(src: &mut R) -> Result<(Vec<u8>, Stats)> {
+    let mut stats = Stats::default();
+    let mut buf = src.read_range(0, OPEN_PREFIX)?;
+    stats.requests += 1;
+    stats.rounds += 1;
+    stats.bytes += buf.len() as u64;
+    if buf.len() >= 12 && check_magic_bytes(&buf[..8]) {
+        let hsize = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+        if (8..=HEADER_MAX_BUFFER_SIZE).contains(&hsize) && buf.len() < 12 + hsize {
+            let more = src.read_range(buf.len() as u64, (12 + hsize - buf.len()) as u64)?;
+            stats.requests += 1;
+            stats.rounds += 1;
+            stats.bytes += more.len() as u64;
+            buf.extend(more);
+        }
+    }
+    let len = header_prefix(&buf)?.len();
+    buf.truncate(len);
+    Ok((buf, stats))
+}
+
+/// Read the start of a data file: the magic bytes, the size prefix and the header, which is
+/// what [`SidecarReader::open`] needs. Takes one request if the header fits in the first
+/// 4 KiB, otherwise two.
+pub fn read_header<R: RangeRead>(src: &mut R) -> Result<Vec<u8>> {
+    Ok(read_header_counted(src)?.0)
 }
 
 impl<R: RangeRead> SidecarReader<R> {
-    /// Open a sidecar for the data file `data`, whose header gives the column types.
+    /// Open a sidecar for a data file.
+    ///
+    /// `header` is the start of the data file through the end of its header (magic bytes, size
+    /// prefix and header; later bytes are ignored), for example from [`read_header`] or
+    /// [`RangeFeatureFetcher::header_bytes`]. It gives the column types. `data_size` is the
+    /// size of the whole data file in bytes, which the planner uses to estimate the size of a
+    /// feature; for HTTP it is the total in the `Content-Range` header.
     ///
     /// The sidecar cannot be checked against the data file: keeping the two files in step is
     /// up to the caller. Indexes of unknown kinds are skipped.
-    pub fn open<D: Read + Seek>(mut src: R, data: &mut D) -> Result<Self> {
-        let (head, data_size) = head_and_header(data)?;
+    pub fn open(mut src: R, header: &[u8], data_size: u64) -> Result<Self> {
+        let head = header_prefix(header)?;
         let header = size_prefixed_root_as_header(&head[8..])?;
         let features = header.features_count();
         let node = header.index_node_size();
@@ -750,57 +779,6 @@ pub fn intersect(a: &[u64], b: &[u64]) -> Vec<u64> {
     out
 }
 
-/// Reads single features of a data file by their feature offset.
-pub struct FeatureFetcher<D: Read + Seek> {
-    data: D,
-    section_start: u64,
-    fbs: FgbFeature,
-    /// Number of features read.
-    pub reads: u64,
-}
-
-impl<D: Read + Seek> FeatureFetcher<D> {
-    pub fn new(mut data: D) -> Result<Self> {
-        let (head, _) = head_and_header(&mut data)?;
-        let header_buf = head[8..].to_vec();
-        let header = size_prefixed_root_as_header(&header_buf)?;
-        let (count, node) = (header.features_count() as usize, header.index_node_size());
-        let index = if node > 0 && count > 0 {
-            crate::packed_r_tree::PackedRTree::index_size(count, node) as u64
-        } else {
-            0
-        };
-        Ok(Self {
-            data,
-            section_start: head.len() as u64 + index,
-            fbs: FgbFeature {
-                header_buf,
-                feature_buf: Vec::new(),
-            },
-            reads: 0,
-        })
-    }
-
-    /// Read the feature at `offset` (relative to the feature section).
-    pub fn get(&mut self, offset: u64) -> Result<&FgbFeature> {
-        self.data
-            .seek(SeekFrom::Start(self.section_start + offset))?;
-        let mut sb = [0u8; 4];
-        self.data.read_exact(&mut sb)?;
-        let size = u32::from_le_bytes(sb) as usize;
-        if size > FEATURE_MAX_BUFFER_SIZE {
-            return fail("feature larger than the buffer budget");
-        }
-        self.fbs.feature_buf.clear();
-        self.fbs.feature_buf.extend_from_slice(&sb);
-        self.fbs.feature_buf.resize(size + 4, 0);
-        self.data.read_exact(&mut self.fbs.feature_buf[4..])?;
-        crate::feature_generated::size_prefixed_root_as_feature(&self.fbs.feature_buf)?;
-        self.reads += 1;
-        Ok(&self.fbs)
-    }
-}
-
 /// How a [`RangeFeatureFetcher`] groups and reads features.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchConfig {
@@ -833,6 +811,7 @@ impl Default for FetchConfig {
 /// requested for its group is read again with one more request.
 pub struct RangeFeatureFetcher<R: RangeRead> {
     src: R,
+    head: Vec<u8>,
     section_start: u64,
     fbs: FgbFeature,
     cfg: FetchConfig,
@@ -842,33 +821,11 @@ pub struct RangeFeatureFetcher<R: RangeRead> {
 }
 
 impl<R: RangeRead> RangeFeatureFetcher<R> {
-    /// Open a data file: one request for the header (4 KiB are requested first).
+    /// Open a data file through `src`. The header is read with one request if it fits in the
+    /// first 4 KiB, otherwise two. Any `Read + Seek` source such as a `File` also works.
     pub fn open(mut src: R, cfg: FetchConfig) -> Result<Self> {
-        let mut stats = Stats::default();
-        let mut buf = src.read_range(0, OPEN_PREFIX)?;
-        stats.requests += 1;
-        stats.rounds += 1;
-        stats.bytes += buf.len() as u64;
-        if buf.len() < 12 || !check_magic_bytes(&buf[..8]) {
-            return Err(Error::MissingMagicBytes);
-        }
-        let hsize = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
-        if !(8..=HEADER_MAX_BUFFER_SIZE).contains(&hsize) {
-            return Err(Error::IllegalHeaderSize(hsize));
-        }
-        let need = 12 + hsize;
-        if buf.len() < need {
-            let more = src.read_range(buf.len() as u64, (need - buf.len()) as u64)?;
-            stats.requests += 1;
-            stats.rounds += 1;
-            stats.bytes += more.len() as u64;
-            buf.extend(more);
-            if buf.len() < need {
-                return fail("truncated header");
-            }
-        }
-        buf.truncate(need);
-        let header_buf = buf[8..].to_vec();
+        let (head, stats) = read_header_counted(&mut src)?;
+        let header_buf = head[8..].to_vec();
         let header = size_prefixed_root_as_header(&header_buf)?;
         let (count, node) = (header.features_count() as usize, header.index_node_size());
         let index = if node > 0 && count > 0 {
@@ -878,7 +835,8 @@ impl<R: RangeRead> RangeFeatureFetcher<R> {
         };
         Ok(Self {
             src,
-            section_start: need as u64 + index,
+            section_start: head.len() as u64 + index,
+            head,
             fbs: FgbFeature {
                 header_buf,
                 feature_buf: Vec::new(),
@@ -896,6 +854,37 @@ impl<R: RangeRead> RangeFeatureFetcher<R> {
     pub fn reset_stats(&mut self) {
         self.stats = Stats::default();
         self.reads = 0;
+    }
+
+    /// The start of the data file through the end of its header, as read by `open`.
+    pub fn header_bytes(&self) -> &[u8] {
+        &self.head
+    }
+
+    /// Read the feature at `offset` (relative to the feature section) with one request, or
+    /// two if the feature is longer than the configured tail.
+    pub fn get(&mut self, offset: u64) -> Result<&FgbFeature> {
+        let start = self.section_start.saturating_add(offset);
+        let first = self.cfg.tail.max(4);
+        let buf = self.read_batch(&[(start, first)])?.remove(0);
+        let Some(sb) = buf.get(..4) else {
+            return fail("feature offset beyond the end of the file");
+        };
+        let size = u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]) as usize;
+        if size > FEATURE_MAX_BUFFER_SIZE {
+            return fail("feature larger than the buffer budget");
+        }
+        match buf.get(..4 + size) {
+            Some(b) => self.load(b)?,
+            None => {
+                let full = self.read_batch(&[(start, 4 + size as u64)])?.remove(0);
+                if full.len() != 4 + size {
+                    return fail("feature runs past the end of the file");
+                }
+                self.load(&full)?;
+            }
+        }
+        Ok(&self.fbs)
     }
 
     fn read_batch(&mut self, ranges: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {

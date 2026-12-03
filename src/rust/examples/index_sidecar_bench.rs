@@ -165,9 +165,13 @@ fn main() -> Res<()> {
         t.elapsed()
     );
 
-    let mut r = SidecarReader::open(Cursor::new(sc.clone()), &mut Cursor::new(&data))?;
+    // A client needs the data file header and size to open a sidecar. A remote client reads
+    // the header with `read_header` (one request) and takes the size from the response.
+    let header = read_header(&mut Cursor::new(&data))?;
+    let data_size = data.len() as u64;
+    let mut r = SidecarReader::open(Cursor::new(sc.clone()), &header, data_size)?;
     println!("open: {:?}", r.stats());
-    let mut f = FeatureFetcher::new(Cursor::new(&data))?;
+    let mut f = RangeFeatureFetcher::open(Cursor::new(&data), FetchConfig::default())?;
 
     r.reset_stats();
     let t = Instant::now();
@@ -252,7 +256,8 @@ fn main() -> Res<()> {
             addr: addr.clone(),
             parallel: true,
         },
-        &mut Cursor::new(&data),
+        &header,
+        data_size,
     )?;
     println!("open: {} HTTP requests", hits.load(Ordering::SeqCst));
     type Query<'a> = &'a mut dyn FnMut(&mut SidecarReader<HttpRange>) -> flatgeobuf::Result<usize>;
@@ -293,7 +298,8 @@ fn main() -> Res<()> {
             addr,
             parallel: false,
         },
-        &mut Cursor::new(&data),
+        &header,
+        data_size,
     )?;
     seq.reset_stats();
     seq.substring("name", "ox street 17")?;
@@ -314,7 +320,8 @@ fn main() -> Res<()> {
                 addr: saddr.clone(),
                 parallel: true,
             },
-            &mut Cursor::new(&data),
+            &header,
+            data_size,
         )?;
         sr.set_cost_model(CostModel::FREE);
         let Some(cand) = sr.substring("name", pat)? else {

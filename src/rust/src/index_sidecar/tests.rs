@@ -86,7 +86,7 @@ fn sidecar(data: &[u8], specs: &[IndexSpec]) -> Vec<u8> {
 /// (offset, id, name, grp) of each feature in file order, found by walking the feature
 /// section independently of the sidecar code.
 fn scan(data: &[u8]) -> Vec<(u64, i32, String, i32)> {
-    let mut f = FeatureFetcher::new(Cursor::new(data)).unwrap();
+    let mut f = fetcher(data);
     let h = crate::header_generated::size_prefixed_root_as_header(&data[8..]).unwrap();
     let n = h.features_count() as usize;
     let idx = if h.index_node_size() > 0 && n > 0 {
@@ -113,7 +113,17 @@ fn scan(data: &[u8]) -> Vec<(u64, i32, String, i32)> {
 }
 
 fn open(sc: &[u8], data: &[u8]) -> SidecarReader<Cursor<Vec<u8>>> {
-    SidecarReader::open(Cursor::new(sc.to_vec()), &mut Cursor::new(data)).unwrap()
+    open_with(Cursor::new(sc.to_vec()), data).unwrap()
+}
+
+/// Open with an arbitrary sidecar source, giving the reader the data file header and size.
+fn open_with<R: RangeRead>(src: R, data: &[u8]) -> crate::Result<SidecarReader<R>> {
+    SidecarReader::open(src, data, data.len() as u64)
+}
+
+/// Reads features of an in-memory data file one at a time.
+fn fetcher(data: &[u8]) -> RangeFeatureFetcher<Cursor<Vec<u8>>> {
+    RangeFeatureFetcher::open(Cursor::new(data.to_vec()), FetchConfig::default()).unwrap()
 }
 
 #[test]
@@ -178,7 +188,7 @@ fn btree_lookup_and_range_with_and_without_spatial_index() {
             )
             .unwrap();
         assert!(empty.is_empty());
-        let mut f = FeatureFetcher::new(Cursor::new(&data)).unwrap();
+        let mut f = fetcher(&data);
         let o = r.lookup("id", KeyValue::Int(497)).unwrap()[0];
         assert_eq!(f.get(o).unwrap().property::<i32>("id").unwrap(), 497);
     }
@@ -242,7 +252,7 @@ fn trigram_candidates_are_a_superset_and_exact_after_check() {
             exp.iter().all(|o| cand.contains(o)),
             "missing candidates for {pat:?}"
         );
-        let mut f = FeatureFetcher::new(Cursor::new(&data)).unwrap();
+        let mut f = fetcher(&data);
         let checked: Vec<u64> = cand
             .iter()
             .copied()
@@ -336,11 +346,11 @@ fn rejects_bad_magic_and_truncated_sidecar() {
     let sc = sidecar(&a, &[IndexSpec::btree("id")]);
     let mut bad = sc.clone();
     bad[0] = b'x';
-    assert!(SidecarReader::open(Cursor::new(bad), &mut Cursor::new(&a)).is_err());
-    assert!(SidecarReader::open(Cursor::new(sc[..10].to_vec()), &mut Cursor::new(&a)).is_err());
+    assert!(open_with(Cursor::new(bad), &a).is_err());
+    assert!(open_with(Cursor::new(sc[..10].to_vec()), &a).is_err());
     // Matching the data file is the caller's job: another file with the same columns opens.
     let b = build(&rows(51), true);
-    assert!(SidecarReader::open(Cursor::new(sc), &mut Cursor::new(&b)).is_ok());
+    assert!(open_with(Cursor::new(sc), &b).is_ok());
 }
 
 #[test]
@@ -376,7 +386,7 @@ fn corrupt_pages_error_instead_of_panicking() {
     for i in (start..sc.len()).step_by(7) {
         let mut bad = sc.clone();
         bad[i] ^= 0xff;
-        if let Ok(mut r) = SidecarReader::open(Cursor::new(bad), &mut Cursor::new(&data)) {
+        if let Ok(mut r) = open_with(Cursor::new(bad), &data) {
             let _ = r.lookup("grp", KeyValue::Int(3));
             let _ = r.range("grp", Bound::Unbounded, Bound::Unbounded);
             let _ = r.substring("name", "alpha");
@@ -434,7 +444,7 @@ fn open_is_one_request_and_trigram_lookups_are_batched() {
         data: sc.clone(),
         calls: calls.clone(),
     };
-    let mut r = SidecarReader::open(src, &mut Cursor::new(&data)).unwrap();
+    let mut r = open_with(src, &data).unwrap();
     assert_eq!(calls.get(), (1, 0), "open needs one read");
     assert_eq!(r.stats().requests, 1);
     r.set_cost_model(CostModel::FREE);
@@ -467,7 +477,7 @@ fn short_reads_are_rejected() {
     }
     let data = build(&rows(2000), true);
     let sc = sidecar(&data, &[IndexSpec::btree("grp")]);
-    if let Ok(mut r) = SidecarReader::open(Short(sc), &mut Cursor::new(&data)) {
+    if let Ok(mut r) = open_with(Short(sc), &data) {
         assert!(r.range("grp", Bound::Unbounded, Bound::Unbounded).is_err());
     }
 }
@@ -660,4 +670,93 @@ fn merge_gap_follows_the_cost_model() {
     assert_eq!(cfg.merge_gap, 8192);
     assert_eq!(cfg.parallel, 8);
     assert!((64..=65_536).contains(&cfg.tail), "{}", cfg.tail);
+}
+
+#[test]
+fn read_header_and_open_without_the_data_file() {
+    let data = build(&rows(300), true);
+    let sc = sidecar(&data, &[IndexSpec::unique_btree("id")]);
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut src = Recording {
+        data: data.clone(),
+        log: log.clone(),
+    };
+    // A remote client reads the header and learns the size without opening the whole file.
+    let header = read_header(&mut src).unwrap();
+    assert_eq!(log.borrow().len(), 1, "a small header takes one request");
+    assert_eq!(&header[..8], &data[..8]);
+    assert!(header.len() < data.len());
+    // Extra bytes after the header are accepted and ignored.
+    let r = SidecarReader::open(
+        Cursor::new(sc.clone()),
+        &data[..4096.min(data.len())],
+        data.len() as u64,
+    );
+    assert!(r.is_ok());
+    let mut r = SidecarReader::open(Cursor::new(sc), &header, data.len() as u64).unwrap();
+    assert_eq!(
+        r.lookup("id", KeyValue::Int(-100 + 3 * 7)).unwrap().len(),
+        1
+    );
+    // A truncated header is an error, not a panic.
+    assert!(SidecarReader::open(Cursor::new(Vec::new()), &header[..header.len() - 1], 1).is_err());
+    assert!(SidecarReader::open(Cursor::new(Vec::new()), &[], 1).is_err());
+    assert!(SidecarReader::open(Cursor::new(Vec::new()), b"not a flatgeobuf", 1).is_err());
+}
+
+#[test]
+fn read_header_takes_two_requests_for_a_large_header() {
+    // Many columns make a header longer than the 4 KiB first read.
+    let mut w = FgbWriter::create_with_options(
+        "wide",
+        GeometryType::Point,
+        FgbWriterOptions {
+            write_index: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..400 {
+        w.add_column(
+            &format!("column_with_a_long_name_{i}"),
+            ColumnType::Int,
+            |_, _| {},
+        );
+    }
+    let g: geo_types::Geometry<f64> = geo_types::Point::new(1.0, 2.0).into();
+    w.add_feature_geom(g, |_| {}).unwrap();
+    let mut data = Vec::new();
+    w.write(&mut data).unwrap();
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut src = Recording {
+        data: data.clone(),
+        log: log.clone(),
+    };
+    let header = read_header(&mut src).unwrap();
+    assert!(header.len() > 4096);
+    assert_eq!(log.borrow().len(), 2);
+    let f = RangeFeatureFetcher::open(Cursor::new(data.clone()), FetchConfig::default()).unwrap();
+    assert_eq!(f.header_bytes(), &header[..]);
+}
+
+#[test]
+fn single_feature_get_matches_get_many() {
+    let data = build(&rows(200), true);
+    let all = scan(&data);
+    let mut f = RangeFeatureFetcher::open(
+        Cursor::new(data.clone()),
+        FetchConfig {
+            merge_gap: 0,
+            tail: 16,
+            max_span: 1 << 20,
+            parallel: 1,
+        },
+    )
+    .unwrap();
+    f.reset_stats();
+    // The tail is shorter than a feature, so each get needs a second request.
+    let feat = f.get(all[10].0).unwrap();
+    assert_eq!(feat.property::<i32>("id").unwrap(), all[10].1);
+    assert_eq!(f.stats().requests, 2);
+    assert!(f.get(data.len() as u64 + 10).is_err());
 }
