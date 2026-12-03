@@ -505,8 +505,21 @@ fn planner_chooses_between_index_and_scan() {
     assert_eq!(exp.len(), 1);
     assert!(exp.iter().all(|o| cand.contains(o)));
 
-    // " #1" occurs in half of all names, so scanning is cheaper than reading them one by one.
-    assert!(r.substring("name", " #1").unwrap().is_none());
+    // " #1" occurs in half of all names. Reading half of the features in merged ranges costs
+    // about as much as a scan, so either answer is fine, but an index answer must be complete.
+    if let Some(cand) = r.substring("name", " #1").unwrap() {
+        let exp = all.iter().filter(|x| x.2.contains(" #1")).map(|x| x.0);
+        assert!(exp.into_iter().all(|o| cand.contains(&o)));
+    }
+    // The estimate for reading every feature is about the size of the feature section, and
+    // grows with the number of candidates.
+    let section = (data.len() - all[0].0 as usize) as f64;
+    let every = r.estimate_fetch_cost(rs.len() as f64);
+    assert!(
+        every > 0.5 * section && every < 2.0 * section + 1e6,
+        "{every} vs {section}"
+    );
+    assert!(r.estimate_fetch_cost(10.0) < r.estimate_fetch_cost(1000.0));
 
     // Planning fetches no posting list: only tree pages.
     r.reset_stats();

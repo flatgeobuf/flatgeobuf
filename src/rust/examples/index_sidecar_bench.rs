@@ -372,6 +372,24 @@ fn main() -> Res<()> {
             })?;
             let st = f.stats();
             assert_eq!(hits_b, hits_one);
+            // Groups the fetcher formed: how many, versus the model's expectation.
+            let cfgf = sr.fetch_config();
+            let mut offs = cand.clone();
+            offs.sort_unstable();
+            let mut groups = 0usize;
+            let mut end = 0u64;
+            for (i, &o) in offs.iter().enumerate() {
+                if i == 0 || o > end + cfgf.merge_gap {
+                    groups += 1;
+                }
+                end = o + cfgf.tail;
+            }
+            println!(
+                "  {pat:?} {name}: {groups} groups of {} candidates, merge gap {}, tail {}",
+                offs.len(),
+                cfgf.merge_gap,
+                cfgf.tail
+            );
             let actual = st.rounds as f64 * cost.request_bytes + st.bytes as f64;
             let est = sr.estimate_fetch_cost(cand.len() as f64);
             println!(

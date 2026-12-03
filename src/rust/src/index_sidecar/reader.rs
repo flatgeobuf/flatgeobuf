@@ -593,11 +593,21 @@ impl<R: RangeRead> SidecarReader<R> {
         let a = self.avg_feature;
         let tail = self.tail() as f64;
         let gap = self.costs.merge_gap() as f64;
+        // Candidates are modelled as random positions in the file, so the distance between the
+        // starts of neighbours is exponential with mean `spacing`. Two neighbours share a request
+        // when that distance is at most `reach`.
         let spacing = (n * a / c).max(a);
-        // Chance that the gap to the next candidate is too large to merge (exponential gaps).
-        let groups = (c * (-(gap + tail) / spacing).exp()).max(1.0).min(c);
-        let bytes = c * a + groups * tail + (c - groups) * spacing.min(gap + tail);
-        let bytes = bytes.min(n * a + groups * tail);
+        let reach = gap + tail;
+        let split = (-reach / spacing).exp(); // chance that a gap is too large to merge
+        let groups = (c * split).max(1.0).min(c);
+        let merged = c - groups;
+        // Mean of the merged gaps, which are shorter than `reach`.
+        let merged_gap = if split < 1.0 {
+            (spacing - reach * split / (1.0 - split)).max(a)
+        } else {
+            a
+        };
+        let bytes = (merged * merged_gap + groups * tail + c * 4.0).min(n * a + groups * tail);
         let rounds = (groups / self.costs.parallel.max(1) as f64).ceil();
         rounds * self.costs.request_bytes + bytes
     }
