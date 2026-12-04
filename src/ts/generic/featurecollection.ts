@@ -11,11 +11,12 @@ import { Header } from '../flat-geobuf/header.js';
 import type { HeaderMeta } from '../header-meta.js';
 import { fromByteBuffer } from '../header-meta.js';
 import { HttpRangeClient, HttpReader } from '../http-reader.js';
-import { calcTreeSize } from '../packedrtree.js';
+import { calcTreeSize, DEFAULT_NODE_SIZE, type Rect } from '../packedrtree.js';
 import type { DeserializeContext } from './deserialize.js';
 import { buildFeature, type IFeature, type IProperties } from './feature.js';
-import { parseGeometry } from './geometry.js';
+import { type IParsedGeometry, parseGeometry } from './geometry.js';
 import { inferGeometryType } from './header.js';
+import { buildSpatialIndex, geometryBounds } from './spatial-index.js';
 
 export type FromFeatureFn = (id: number, feature: Feature, header: HeaderMeta) => IFeature;
 type ReadFn = (size: number, purpose: string) => Promise<ArrayBuffer | Uint8Array>;
@@ -26,28 +27,57 @@ const browserWasmUrl = (() => {
     return scriptSrc ? new URL('zstd.wasm', new URL(scriptSrc, document.baseURI)).href : undefined;
 })();
 
-/**
- * Serialize generic features to FlatGeobuf
- * @param features
- */
-export function serialize(features: IFeature[]): Uint8Array {
-    const headerMeta = introspectHeaderMeta(features);
-    const header = buildHeader(headerMeta);
-    const featureBuffers: Uint8Array[] = features.map((f) => {
+export interface SerializeOptions {
+    /** Write a packed spatial index and store features in Hilbert order. Defaults to false. */
+    spatialIndex?: boolean;
+    /** EPSG code to write in the header. */
+    crsCode?: number;
+}
+
+/** Serialize generic features to FlatGeobuf. */
+export function serialize(features: IFeature[], options?: SerializeOptions): Uint8Array {
+    const header = introspectHeaderMeta(features);
+    return serializeFeatures(features, header, options, (f) => {
         if (!f.getGeometry) throw new Error('Missing getGeometry implementation');
         if (!f.getProperties) throw new Error('Missing getProperties implementation');
-        return buildFeature(parseGeometry(f.getGeometry(), headerMeta.geometryType), f.getProperties(), headerMeta);
+        const geometry = f.getGeometry();
+        if (!geometry) throw new Error('Cannot serialize a feature without geometry');
+        return [parseGeometry(geometry, header.geometryType), f.getProperties()];
     });
-    const featuresLength = featureBuffers.map((f) => f.length).reduce((a, b) => a + b);
-    const uint8 = new Uint8Array(magicbytes.length + header.length + featuresLength);
-    uint8.set(header, magicbytes.length);
-    let offset = magicbytes.length + header.length;
-    for (const feature of featureBuffers) {
-        uint8.set(feature, offset);
+}
+
+export function serializeFeatures<T>(
+    features: T[],
+    headerMeta: HeaderMeta,
+    options: SerializeOptions | undefined,
+    parse: (feature: T) => [IParsedGeometry, IProperties],
+): Uint8Array {
+    const bounds: Rect[] | undefined = options?.spatialIndex && features.length > 0 ? [] : undefined;
+    let buffers = features.map((feature) => {
+        const [geometry, properties] = parse(feature);
+        if (bounds) bounds.push(geometryBounds(geometry));
+        return buildFeature(geometry, properties, headerMeta);
+    });
+    let index: Uint8Array | undefined;
+    if (bounds) {
+        const tree = buildSpatialIndex(buffers, bounds);
+        const { minX, minY, maxX, maxY } = tree.extent;
+        headerMeta.envelope = new Float64Array([minX, minY, maxX, maxY]);
+        headerMeta.indexNodeSize = DEFAULT_NODE_SIZE;
+        index = tree.bytes;
+        buffers = tree.buffers;
+    }
+    const header = buildHeader(headerMeta, options?.crsCode);
+    let offset = magicbytes.length + header.length + (index?.length ?? 0);
+    const bytes = new Uint8Array(offset + buffers.reduce((size, buffer) => size + buffer.length, 0));
+    bytes.set(magicbytes);
+    bytes.set(header, magicbytes.length);
+    if (index) bytes.set(index, magicbytes.length + header.length);
+    for (const feature of buffers) {
+        bytes.set(feature, offset);
         offset += feature.length;
     }
-    uint8.set(magicbytes);
-    return uint8;
+    return bytes;
 }
 
 export async function* deserialize(input: Uint8Array, ctx: DeserializeContext): AsyncGenerator<IFeature> {
@@ -205,11 +235,13 @@ export function buildHeader(header: HeaderMeta, crsCode = 0): Uint8Array {
         Crs.addCode(builder, crsCode);
         crsOffset = Crs.endCrs(builder);
     }
+    const envelopeOffset = header.envelope ? Header.createEnvelopeVector(builder, header.envelope) : 0;
     Header.startHeader(builder);
+    if (envelopeOffset) Header.addEnvelope(builder, envelopeOffset);
     if (crsOffset) Header.addCrs(builder, crsOffset);
     Header.addFeaturesCount(builder, BigInt(header.featuresCount));
     Header.addGeometryType(builder, header.geometryType);
-    Header.addIndexNodeSize(builder, 0);
+    Header.addIndexNodeSize(builder, header.indexNodeSize);
     if (columnOffsets) Header.addColumns(builder, columnOffsets);
     Header.addName(builder, nameOffset);
     const offset = Header.endHeader(builder);
@@ -270,7 +302,7 @@ export function mapColumn(properties: IProperties, k: string): ColumnMeta {
 
 function introspectHeaderMeta(features: IFeature[]): HeaderMeta {
     const sampleFeature = features[0];
-    const properties = sampleFeature.getProperties ? sampleFeature.getProperties() : {};
+    const properties = sampleFeature?.getProperties ? sampleFeature.getProperties() : {};
 
     let columns: ColumnMeta[] | null = null;
     if (properties)
