@@ -18,7 +18,10 @@ const MAX_DIRECTORY: u64 = 16 * 1024 * 1024;
 const COALESCE_GAP: u64 = 4096;
 /// Bytes requested first when opening, so the directory usually arrives in one request.
 const OPEN_PREFIX: u64 = 4096;
-/// Internal pages are kept in memory when they take at most this many bytes.
+/// All internal pages of an index are fetched at once, with one request, when they take at most
+/// this many bytes. Larger sets are read one page per level along the paths that are looked up.
+const EAGER_UPPER_MAX: u64 = 64 * 1024;
+/// Internal pages that are read one by one are kept in memory up to this many bytes.
 const UPPER_CACHE_MAX: u64 = 4 * 1024 * 1024;
 /// Posting lists fetched per round after the rarest one.
 const LIST_BATCH: usize = 4;
@@ -54,6 +57,8 @@ pub struct SidecarReader<R: RangeRead> {
     src: R,
     prefix: Vec<u8>,
     upper: Vec<Option<Vec<u8>>>,
+    page_cache: std::collections::HashMap<(usize, u64), Vec<u8>>,
+    page_cache_bytes: u64,
     blob_start: u64,
     indexes: Vec<Idx>,
     stats: Stats,
@@ -195,6 +200,8 @@ impl<R: RangeRead> SidecarReader<R> {
             src,
             prefix,
             upper,
+            page_cache: std::collections::HashMap::new(),
+            page_cache_bytes: 0,
             blob_start: 12 + dsize,
             indexes,
             stats,
@@ -272,9 +279,10 @@ impl<R: RangeRead> SidecarReader<R> {
     /// Pages of an index as `(offset, length)` within its blob, as one batch. The internal
     /// pages are fetched once, with one request, and then served from memory.
     fn pages(&mut self, idx: &Idx, pages: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
-        let cacheable = idx.upper_length > 0 && idx.upper_length <= UPPER_CACHE_MAX;
         let inside = |o: u64, l: u64| o.checked_add(l).is_some_and(|e| e <= idx.upper_length);
-        if cacheable && self.upper[idx.pos].is_none() && pages.iter().any(|&(o, l)| inside(o, l)) {
+        // A small set of internal pages is fetched at once, with one request.
+        let eager = idx.upper_length > 0 && idx.upper_length <= EAGER_UPPER_MAX;
+        if eager && self.upper[idx.pos].is_none() && pages.iter().any(|&(o, l)| inside(o, l)) {
             let u = self.read(idx.offset, idx.upper_length)?;
             self.upper[idx.pos] = Some(u);
         }
@@ -282,15 +290,23 @@ impl<R: RangeRead> SidecarReader<R> {
         let mut fetch = Vec::new();
         let mut slot = Vec::new();
         for (i, &(o, l)) in pages.iter().enumerate() {
-            match &self.upper[idx.pos] {
-                Some(u) if inside(o, l) => out[i] = u[o as usize..(o + l) as usize].to_vec(),
-                _ => {
-                    fetch.push((idx.offset.saturating_add(o), l));
-                    slot.push(i);
-                }
+            if let (Some(u), true) = (&self.upper[idx.pos], inside(o, l)) {
+                out[i] = u[o as usize..(o + l) as usize].to_vec();
+            } else if let Some(p) = self.page_cache.get(&(idx.pos, o)) {
+                out[i] = p.clone();
+            } else {
+                fetch.push((idx.offset.saturating_add(o), l));
+                slot.push(i);
             }
         }
         for (g, i) in self.read_many(&fetch)?.into_iter().zip(slot) {
+            // Internal pages of a large index are kept, up to a budget, so the top of the tree
+            // is read once however many lookups follow. Leaves are not kept.
+            let (o, l) = pages[i];
+            if inside(o, l) && self.page_cache_bytes + l <= UPPER_CACHE_MAX {
+                self.page_cache_bytes += l;
+                self.page_cache.insert((idx.pos, o), g.clone());
+            }
             out[i] = g;
         }
         Ok(out)

@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
+import * as flatbuffers from 'flatbuffers';
 import { describe, expect, it } from 'vitest';
 import { ArrayReader } from '../array-reader.js';
 import type { ColumnMeta } from '../column-meta.js';
 import { ColumnType } from '../flat-geobuf/column-type.js';
+import { Directory } from '../flat-geobuf/fgx/directory.js';
 import type { RangeClient } from '../http-reader.js';
 import { caseFold, cmpKeys, keyFromQuery, keyKindForColumn, SidecarError, trigramKeys } from './codec.js';
 import { SidecarReader } from './reader.js';
@@ -285,6 +287,102 @@ describe('trees of every shape', () => {
         fresh.resetStats();
         await Promise.all([1, 500, 900, 1400, 2000].map((i) => fresh.lookup('v', i * 3 - 100)));
         expect(fresh.stats.requests).toBeLessThanOrEqual(1 + 5);
+    });
+
+    describe('a tree whose internal pages are large', () => {
+        // 300 byte keys make the internal pages of 12,000 entries about 100 KiB, above the limit
+        // for fetching them all at once, so lookups walk down from the root.
+        const key = (i: number) => `${String(i).padStart(300, '0')}`;
+        const enc = new TextEncoder();
+        const entries = Array.from({ length: 12_000 }, (_, i) => ({ key: enc.encode(key(i)), offsets: [i * 100] }));
+        const bytes = buildSidecar([
+            { column: 'k', type: 'btree', kind: strKind, entries, leafEntries: 40, fanout: 8 },
+        ]);
+        const columns = [column('k', ColumnType.String)];
+
+        it('is large enough to take the path walking branch', async () => {
+            const r = await SidecarReader.open(bytes, columns);
+            const dsize = new DataView(bytes.buffer).getUint32(8, true);
+            const dir = Directory.getSizePrefixedRootAsDirectory(
+                new flatbuffers.ByteBuffer(bytes.slice(8, 12 + dsize)),
+            );
+            expect(Number(dir.indexes(0)?.upperLength())).toBeGreaterThan(64 * 1024);
+            r.resetStats();
+            await r.lookup('k', key(777));
+            // A cold lookup reads a page per level, not all of the internal pages.
+            expect(r.stats.bytes).toBeLessThan(40_000);
+        });
+
+        it('reads one page per level for a cold lookup, not all internal pages', async () => {
+            const client = new Recording(bytes);
+            const r = await SidecarReader.open(client, columns);
+            r.resetStats();
+            expect(await r.lookup('k', key(9_001))).toEqual([900_100]);
+            // One request per level: root, middle, bottom, leaf (the root may arrive with the open prefix).
+            expect(r.stats.requests).toBeLessThanOrEqual(4);
+            expect(r.stats.requests).toBeGreaterThanOrEqual(3);
+            expect(r.stats.rounds).toBe(r.stats.requests);
+            expect(r.stats.bytes).toBeLessThan(40_000);
+        });
+
+        it('keeps the internal pages it has read, so later lookups fetch only what is new', async () => {
+            const r = await SidecarReader.open(new Recording(bytes), columns);
+            r.resetStats();
+            await r.lookup('k', key(9_001));
+            const cold = r.stats.requests;
+            // Same leaf: every internal page is cached, so only the leaf is read (leaves are not kept).
+            r.resetStats();
+            expect(await r.lookup('k', key(9_002))).toEqual([900_200]);
+            expect(r.stats.requests).toBe(1);
+            // Another leaf below the same bottom internal page (320 keys each): only its leaf.
+            r.resetStats();
+            expect(await r.lookup('k', key(9_100))).toEqual([910_000]);
+            expect(r.stats.requests).toBe(1);
+            // The next bottom page was not read yet: that page and the leaf.
+            r.resetStats();
+            expect(await r.lookup('k', key(9_600))).toEqual([960_000]);
+            expect(r.stats.requests).toBe(2);
+            // Far away, under another second level page: the root came with the open prefix, so
+            // this costs as much as the cold lookup.
+            r.resetStats();
+            expect(await r.lookup('k', key(100))).toEqual([10_000]);
+            expect(r.stats.requests).toBe(cold);
+        });
+
+        it('shares requests between concurrent lookups', async () => {
+            const r = await SidecarReader.open(new Recording(bytes), columns);
+            r.resetStats();
+            const got = await Promise.all([10, 11, 12, 5000, 5001, 11_999].map((i) => r.lookup('k', key(i))));
+            expect(got).toEqual([[1000], [1100], [1200], [500_000], [500_100], [1_199_900]]);
+            // Six lookups, three distinct root-to-leaf paths: far fewer requests than 6 times the height.
+            expect(r.stats.requests).toBeLessThanOrEqual(12);
+        });
+
+        it('answers lookups, ranges and misses like a scan', async () => {
+            const r = await SidecarReader.open(new Recording(bytes), columns);
+            for (const i of [0, 1, 39, 40, 41, 6000, 11_998, 11_999])
+                expect(await r.lookup('k', key(i))).toEqual([i * 100]);
+            expect(await r.lookup('k', key(12_000))).toEqual([]);
+            expect(await r.lookup('k', 'zzz')).toEqual([]);
+            expect(await r.lookup('k', '')).toEqual([]);
+            const got = await r.range('k', { gte: key(2_500), lt: key(2_700) });
+            expect(got).toEqual(Array.from({ length: 200 }, (_, i) => (2_500 + i) * 100));
+            expect((await r.range('k', {})).length).toBe(12_000);
+        });
+
+        it('recovers after a failed request', async () => {
+            let fail = true;
+            const flaky: RangeClient = {
+                getRange: async (begin, length) => {
+                    if (begin > 0 && fail) throw new Error('network down');
+                    return bytes.slice(begin, begin + length).buffer as ArrayBuffer;
+                },
+            };
+            const r = await SidecarReader.open(flaky, columns);
+            await expect(r.lookup('k', key(5_000))).rejects.toThrow(/network down/);
+            fail = false;
+            expect(await r.lookup('k', key(5_000))).toEqual([500_000]);
+        });
     });
 
     it('reads a range with consecutive leaf pages in few requests', async () => {

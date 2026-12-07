@@ -329,6 +329,67 @@ fn deep_tree_with_long_keys() {
 }
 
 #[test]
+fn large_internal_pages_are_read_along_the_path() {
+    // 300 byte keys make the internal pages of 12,000 entries more than 64 KiB, so lookups
+    // walk down from the root instead of fetching every internal page at once.
+    let key = |i: u64| format!("{i:0>300}");
+    let rs: Vec<Row> = (0..12_000)
+        .map(|i| Row {
+            id: i,
+            grp: 0,
+            name: key(i as u64 * 7919 % 100_003),
+            score: 0.0,
+            ts: "2000-01-01T00:00:00Z".into(),
+        })
+        .collect();
+    let data = build(&rs, true);
+    let sc = sidecar(&data, &[IndexSpec::btree("name")]);
+    let dir = super::index_generated::size_prefixed_root_as_directory(&sc[8..]).unwrap();
+    let idx = dir.indexes().get(0);
+    assert!(idx.height() >= 3, "height {}", idx.height());
+    assert!(idx.upper_length() > 64 * 1024, "{}", idx.upper_length());
+
+    let mut r = open(&sc, &data);
+    r.reset_stats();
+    let k = key(39_595);
+    assert_eq!(r.lookup("name", KeyValue::Str(&k)).unwrap().len(), 1);
+    // One request per level below the root, which arrived with the open prefix.
+    let cold = r.stats();
+    assert!(
+        (2..=idx.height() as u64).contains(&cold.requests),
+        "{cold:?}"
+    );
+    assert_eq!(cold.rounds, cold.requests);
+    assert!(
+        cold.bytes < idx.upper_length() / 2,
+        "{cold:?} vs {}",
+        idx.upper_length()
+    );
+
+    // The same leaf again: every internal page is cached, so only the leaf is read.
+    r.reset_stats();
+    assert_eq!(r.lookup("name", KeyValue::Str(&k)).unwrap().len(), 1);
+    assert_eq!(r.stats().requests, 1);
+
+    // Every key is found, and a full range returns all of them.
+    for i in (0..12_000).step_by(997) {
+        let k = key(i as u64 * 7919 % 100_003);
+        assert_eq!(r.lookup("name", KeyValue::Str(&k)).unwrap().len(), 1);
+    }
+    assert!(
+        r.lookup("name", KeyValue::Str(&key(100_004)))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        r.range("name", Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .len(),
+        12_000
+    );
+}
+
+#[test]
 fn rejects_bad_magic_and_truncated_sidecar() {
     let a = build(&rows(50), true);
     let sc = sidecar(&a, &[IndexSpec::btree("id")]);

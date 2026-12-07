@@ -28,7 +28,9 @@ const MAX_READ = 64 * 1024 * 1024;
 const MAX_SPAN = 16 * 1024 * 1024;
 /** Posting lists closer together than this share one request. */
 const COALESCE_GAP = 4096;
-/** Internal pages are kept in memory when they take at most this many bytes. */
+/** All internal pages are fetched at once, with one request, when they take at most this many bytes. */
+const EAGER_UPPER_MAX = 64 * 1024;
+/** Internal pages that are fetched one by one are kept in memory up to this many bytes per index. */
 const UPPER_CACHE_MAX = 4 * 1024 * 1024;
 /** Requests of one batch that are in flight at once. */
 const MAX_CONCURRENT = 8;
@@ -79,8 +81,11 @@ interface Idx extends SidecarIndexInfo {
     rootLength: number;
     height: number;
     upperLength: number;
-    /** All internal pages, fetched once with one request. */
+    /** All internal pages, fetched once with one request, if they are small. */
     upper?: Promise<Uint8Array>;
+    /** Internal pages fetched one by one, by offset, for a large index. */
+    cache: Map<number, Promise<Uint8Array>>;
+    cacheBytes: number;
 }
 
 type Bound = { key: Uint8Array; inclusive: boolean } | undefined;
@@ -234,6 +239,8 @@ export class SidecarReader {
                     rootLength,
                     height,
                     upperLength,
+                    cache: new Map(),
+                    cacheBytes: 0,
                 });
             }
         } catch (e) {
@@ -326,35 +333,64 @@ export class SidecarReader {
     }
 
     /**
-     * Pages of an index, as ranges relative to its blob, in one batch. The internal pages are
-     * fetched once, with one request, and then served from memory.
+     * Pages of an index, as ranges relative to its blob, in one batch.
+     *
+     * If all internal pages are small they are fetched once, with one request, and served from
+     * memory. Otherwise only the pages on the paths that are looked up are fetched, one batch per
+     * level, and internal pages are kept in memory up to a budget, so the top of the tree is paid
+     * for once however many lookups follow.
      */
     private async pages(idx: Idx, pages: readonly Range[]): Promise<Uint8Array[]> {
         const inside = ([o, l]: Range) => o + l <= idx.upperLength;
-        let upper: Uint8Array | undefined;
-        if (idx.upperLength > 0 && idx.upperLength <= UPPER_CACHE_MAX && pages.some(inside)) {
+        if (idx.upperLength > 0 && idx.upperLength <= EAGER_UPPER_MAX && pages.some(inside)) {
             idx.upper ??= this.readMany([[idx.offset, idx.upperLength]]).then((r) => r[0]);
+            let upper: Uint8Array;
             try {
                 upper = await idx.upper;
             } catch (e) {
                 idx.upper = undefined;
                 throw e;
             }
+            const missing: number[] = [];
+            const out: Uint8Array[] = new Array(pages.length);
+            pages.forEach((p, i) => {
+                if (inside(p)) out[i] = upper.subarray(p[0], p[0] + p[1]);
+                else missing.push(i);
+            });
+            (await this.readMany(missing.map((i) => [idx.offset + pages[i][0], pages[i][1]] as Range))).forEach(
+                (b, k) => {
+                    out[missing[k]] = b;
+                },
+            );
+            return out;
         }
-        const out: Uint8Array[] = new Array(pages.length);
-        const rest: Range[] = [];
-        const slot: number[] = [];
+        const waits: Promise<Uint8Array>[] = new Array(pages.length);
+        const missing: number[] = [];
         pages.forEach((p, i) => {
-            if (upper && inside(p)) out[i] = upper.subarray(p[0], p[0] + p[1]);
-            else {
-                rest.push([idx.offset + p[0], p[1]]);
-                slot.push(i);
-            }
+            const cached = inside(p) ? idx.cache.get(p[0]) : undefined;
+            if (cached) waits[i] = cached;
+            else missing.push(i);
         });
-        (await this.readMany(rest)).forEach((b, k) => {
-            out[slot[k]] = b;
-        });
-        return out;
+        if (missing.length > 0) {
+            const fetched = this.readMany(missing.map((i) => [idx.offset + pages[i][0], pages[i][1]] as Range));
+            missing.forEach((i, k) => {
+                const page = fetched.then((b) => b[k]);
+                waits[i] = page;
+                const [offset, length] = pages[i];
+                // Concurrent lookups share the request of a page that is on its way.
+                if (inside(pages[i]) && idx.cacheBytes + length <= UPPER_CACHE_MAX) {
+                    idx.cache.set(offset, page);
+                    idx.cacheBytes += length;
+                    page.catch(() => {
+                        if (idx.cache.get(offset) === page) {
+                            idx.cache.delete(offset);
+                            idx.cacheBytes -= length;
+                        }
+                    });
+                }
+            });
+        }
+        return Promise.all(waits);
     }
 
     /** Leaf entries for several keys, descending all keys together: one batch per level. */

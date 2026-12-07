@@ -145,10 +145,17 @@ A reader that keeps the internal pages in memory skips step 1 for later lookups.
   blob, which is the root page of the first index. If the directory is larger, one
   more request completes it.
 - **Internal pages.** Because they are the first `upper_length` bytes of the
-  blob, one request fetches all of them. Readers SHOULD keep them in memory across
-  queries, so that a repeated B-tree lookup needs one sidecar request (the leaf)
-  plus the feature read. If `upper_length` is large, a reader MAY instead fetch
-  and keep individual pages.
+  blob, one request can fetch all of them. That costs one round trip and keeps
+  later lookups to one request (the leaf) plus the feature read, but it reads
+  `upper_length` bytes up front, which is large for long keys: the pages of an
+  index on 36 byte keys can take hundreds of KiB. A reader SHOULD therefore fetch
+  all of them at once only when `upper_length` is small (the readers in this
+  repository use 64 KiB), and otherwise read one page per level along the paths
+  it needs, one batch per level, starting from the root page. In either case it
+  SHOULD keep the internal pages it has read in memory across queries, within a
+  budget. Walking down saves bytes and costs one more round trip per level on a
+  cold lookup; a reader that expects few lookups on a slow link may prefer it
+  even for small trees.
 - **Parallel requests.** Requests that do not depend on each other MAY be issued
   together. A multi-key query, such as the trigram lookups of a substring query,
   can descend all keys level by level with one batch of requests per level, and
