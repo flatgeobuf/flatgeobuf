@@ -3,15 +3,28 @@
 import * as flatbuffers from 'flatbuffers';
 import { ArrayReader } from '../array-reader.js';
 import type { ColumnMeta } from '../column-meta.js';
-import { SIZE_PREFIX_LEN } from '../constants.js';
+import { magicbytes, SIZE_PREFIX_LEN } from '../constants.js';
+import type { ColumnType } from '../flat-geobuf/column-type.js';
 import { Directory } from '../flat-geobuf/fgx/directory.js';
 import { Index } from '../flat-geobuf/fgx/index.js';
 import { IndexType } from '../flat-geobuf/fgx/index-type.js';
 import { Normalization } from '../flat-geobuf/fgx/normalization.js';
+import { GeometryType } from '../flat-geobuf/geometry-type.js';
 import type { IProperties } from '../generic/feature.js';
-import { parseProperties } from '../generic/feature.js';
+import { buildFeature, parseProperties } from '../generic/feature.js';
+import { buildHeader } from '../generic/featurecollection.js';
+import type { IParsedGeometry } from '../generic/geometry.js';
+import type { HeaderMeta } from '../header-meta.js';
 import { calcTreeSize } from '../packedrtree.js';
-import type { KeyKind } from './codec.js';
+import {
+    cmpBytes,
+    cmpKeys,
+    type KeyKind,
+    type KeyValue,
+    keyFromQuery,
+    keyKindForColumn,
+    trigramKeys,
+} from './codec.js';
 
 export interface ScannedFeature {
     /** Byte offset in the feature section, which is what an index stores. */
@@ -218,4 +231,84 @@ export function buildSidecar(indexes: TestIndex[]): Uint8Array {
         at += b.blob.length;
     }
     return out;
+}
+
+/** One column of a generated dataset. */
+export interface DatasetColumn {
+    name: string;
+    type: ColumnType;
+    /** Build a B-tree index on it, or a trigram index for a String column. */
+    index?: 'btree' | 'trigram';
+}
+
+/**
+ * A data file of points without a spatial index, and a sidecar for it, made from the values the
+ * rows were generated from. The sidecar keys come from `keyFromQuery`, so they are independent of
+ * the code that reads values back out of a feature. A `null` value leaves the column out of the
+ * feature, and so out of the indexes.
+ */
+export function buildDataset(
+    columns: DatasetColumn[],
+    rows: Record<string, unknown>[],
+): { data: Uint8Array; sidecar: Uint8Array; columns: ColumnMeta[]; features: ScannedFeature[] } {
+    const meta: ColumnMeta[] = columns.map((c) => ({
+        name: c.name,
+        type: c.type,
+        title: null,
+        description: null,
+        width: -1,
+        precision: -1,
+        scale: -1,
+        nullable: true,
+        unique: false,
+        primary_key: false,
+    }));
+    const header: HeaderMeta = {
+        geometryType: GeometryType.Point,
+        columns: meta,
+        envelope: null,
+        featuresCount: rows.length,
+        indexNodeSize: 0,
+        crs: null,
+        title: null,
+        description: null,
+        metadata: null,
+    };
+    const head = buildHeader(header);
+    const buffers = rows.map((row, i) =>
+        buildFeature({ xy: [i, i], type: GeometryType.Point } as IParsedGeometry, row as IProperties, header),
+    );
+    const data = new Uint8Array(magicbytes.length + head.length + buffers.reduce((n, b) => n + b.length, 0));
+    data.set(magicbytes);
+    data.set(head, magicbytes.length);
+    let at = magicbytes.length + head.length;
+    for (const b of buffers) {
+        data.set(b, at);
+        at += b.length;
+    }
+    const { features } = scanFeatures(data);
+
+    const indexes: TestIndex[] = [];
+    for (const c of columns) {
+        if (!c.index) continue;
+        const kind = keyKindForColumn(c.type) as KeyKind;
+        const byKey = new Map<string, { key: Uint8Array; offsets: number[] }>();
+        const add = (key: Uint8Array, offset: number) => {
+            const id = Array.from(key).join(',');
+            const e = byKey.get(id) ?? { key, offsets: [] };
+            if (e.offsets[e.offsets.length - 1] !== offset) e.offsets.push(offset);
+            byKey.set(id, e);
+        };
+        rows.forEach((row, i) => {
+            const v = row[c.name];
+            if (v === null || v === undefined) return;
+            if (c.index === 'trigram') for (const k of trigramKeys(v as string)) add(k, features[i].offset);
+            else add(keyFromQuery(kind, v as KeyValue), features[i].offset);
+        });
+        const entries = [...byKey.values()].sort((a, b) =>
+            c.index === 'trigram' ? cmpBytes(a.key, b.key) : cmpKeys(kind, a.key, b.key),
+        );
+        indexes.push({ column: c.name, type: c.index, kind, entries, leafEntries: 32, fanout: 8 });
+    }
+    return { data, sidecar: buildSidecar(indexes), columns: meta, features };
 }

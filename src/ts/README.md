@@ -75,9 +75,15 @@ for await (const feature of features) console.log(feature.properties);
   order. The one exception is a single range condition (`gt`, `gte`, `lt`, `lte`): the index is then
   read only as far as the smallest values, so the result holds features with the smallest values,
   not the first in file order.
-- Only the matches within the limit are read from the data file. With several conditions, or a
-  substring pattern longer than 3 characters, the index lists are still read in full, because
-  cutting them before they are combined would lose matches.
+- Only the matches within the limit are read from the data file.
+- With several conditions and a limit, the index lists are not all read in full, which for a few
+  common values means megabytes. Lists of up to 1000 features (or `limit`) are read and
+  intersected. Otherwise the shortest list of an `eq` or `contains` condition is read from its start
+  in growing parts, and the other conditions are checked on the features that are fetched. If that
+  needs more features than reading the lists would cost, the lists are read in full. The result is
+  the same either way. A range condition is only used if all of it is small, because its list is
+  ordered by key, not by position in the file. With `rect`, or with `limit: Infinity`, the lists
+  are read in full.
 
 - A column in `where` takes `eq`, or `contains`, or bounds (`gt` or `gte`, and `lt` or `lte`).
   All conditions must hold. A condition that is not understood throws, it is never ignored.

@@ -6,11 +6,14 @@ import {
     cmpKeys,
     datetimeKey,
     foldCodePoint,
+    keyBound,
     keyFromQuery,
+    keyFromRaw,
     keyKindForColumn,
     readVarint,
     SidecarError,
     trigramKeys,
+    withinBounds,
 } from './codec.js';
 import { decodeList, intersect, parseInternal, parseLeaf } from './tree.js';
 
@@ -137,6 +140,98 @@ describe('B-tree keys', () => {
         expect(() => keyFromQuery(kind(ColumnType.Int), 'x')).toThrow(/does not match/);
         expect(keyKindForColumn(ColumnType.Json)).toBeUndefined();
         expect(keyKindForColumn(ColumnType.Binary)).toBeUndefined();
+    });
+});
+
+describe('keys of values found in a feature', () => {
+    const le = (width: number, write: (v: DataView) => void) => {
+        const b = new Uint8Array(width);
+        write(new DataView(b.buffer));
+        return b;
+    };
+    const kind = (t: ColumnType) => keyKindForColumn(t) as NonNullable<ReturnType<typeof keyKindForColumn>>;
+
+    it('gives the key that the index holds for the same value', () => {
+        const f64 = (x: number) => le(8, (v) => v.setFloat64(0, x, true));
+        const f32 = (x: number) => le(4, (v) => v.setFloat32(0, x, true));
+        const nanBits = (hi: number, lo: number) =>
+            le(8, (v) => {
+                v.setUint32(0, lo, true);
+                v.setUint32(4, hi, true);
+            });
+        const same = (k: ReturnType<typeof kind>, raw: Uint8Array, query: Parameters<typeof keyFromQuery>[1]) =>
+            expect(Array.from(keyFromRaw(k, raw)), `${JSON.stringify(k)} ${String(query)}`).toEqual(
+                Array.from(keyFromQuery(k, query)),
+            );
+        const d = kind(ColumnType.Double);
+        same(d, f64(-0), 0);
+        same(d, f64(-0), -0);
+        same(d, f64(1.5), 1.5);
+        same(d, f64(Number.NaN), Number.NaN);
+        // Other NaN bit patterns are the same key.
+        same(d, nanBits(0xfff80000, 1), Number.NaN);
+        same(d, nanBits(0x7ff00000, 7), Number.NaN);
+        same(d, f64(Number.NEGATIVE_INFINITY), Number.NEGATIVE_INFINITY);
+        const fl = kind(ColumnType.Float);
+        same(fl, f32(-0), 0);
+        same(fl, f32(0.1), 0.1);
+        same(fl, f32(Number.NaN), Number.NaN);
+        same(
+            fl,
+            le(4, (v) => v.setUint32(0, 0xffc00001, true)),
+            Number.NaN,
+        );
+        const b = kind(ColumnType.Bool);
+        same(b, new Uint8Array([0]), false);
+        same(b, new Uint8Array([1]), true);
+        // Any non-zero byte is true, as in the writer.
+        same(b, new Uint8Array([2]), true);
+        same(b, new Uint8Array([255]), true);
+        same(
+            kind(ColumnType.Int),
+            le(4, (v) => v.setInt32(0, -5, true)),
+            -5,
+        );
+        same(kind(ColumnType.UByte), new Uint8Array([255]), 255);
+        same(
+            kind(ColumnType.Long),
+            le(8, (v) => v.setBigInt64(0, -(2n ** 63n), true)),
+            -(2n ** 63n),
+        );
+        same(
+            kind(ColumnType.ULong),
+            le(8, (v) => v.setBigUint64(0, 2n ** 64n - 1n, true)),
+            2n ** 64n - 1n,
+        );
+        same(kind(ColumnType.String), new TextEncoder().encode('Stra\u00dfe'), 'Stra\u00dfe');
+        const dt = (s: string) => new TextEncoder().encode(s);
+        same(kind(ColumnType.DateTime), dt('2020-02-29T14:34:56+02:00'), '2020-02-29T12:34:56Z');
+        same(kind(ColumnType.DateTime), dt('2020-02-29T12:34:56'), '2020-02-29T12:34:56Z');
+    });
+
+    it('rejects a value of the wrong size', () => {
+        expect(() => keyFromRaw(kind(ColumnType.Int), new Uint8Array(3))).toThrow(SidecarError);
+        expect(() => keyFromRaw(kind(ColumnType.Double), new Uint8Array(4))).toThrow(SidecarError);
+        expect(() => keyFromRaw(kind(ColumnType.Float), new Uint8Array(8))).toThrow(SidecarError);
+        expect(() => keyFromRaw(kind(ColumnType.Bool), new Uint8Array(2))).toThrow(SidecarError);
+        expect(() => keyFromRaw(kind(ColumnType.DateTime), new TextEncoder().encode('not a time'))).toThrow(
+            SidecarError,
+        );
+    });
+
+    it('tests bounds with inclusive and exclusive ends', () => {
+        const k = kind(ColumnType.Int);
+        const key = (n: number) => keyFromQuery(k, n);
+        const within = (n: number, lo: [number, boolean] | undefined, hi: [number, boolean] | undefined) =>
+            withinBounds(k, key(n), lo && keyBound(k, lo[0], lo[1]), hi && keyBound(k, hi[0], hi[1]));
+        expect(within(5, [5, true], [10, true])).toBe(true);
+        expect(within(5, [5, false], [10, true])).toBe(false);
+        expect(within(10, [5, true], [10, true])).toBe(true);
+        expect(within(10, [5, true], [10, false])).toBe(false);
+        expect(within(4, [5, true], undefined)).toBe(false);
+        expect(within(11, undefined, [10, true])).toBe(false);
+        expect(within(-1000, undefined, undefined)).toBe(true);
+        expect(keyBound(k, undefined, true)).toBeUndefined();
     });
 });
 

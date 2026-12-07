@@ -245,6 +245,54 @@ export function datetimeKey(s: string): Uint8Array {
     return out;
 }
 
+/**
+ * Key bytes for the raw bytes of a property value of a feature, derived the way the writer derives
+ * the key of the index, so that a value found in a feature compares with a query key exactly as
+ * the index would. Integers are stored as their key, little-endian.
+ */
+export function keyFromRaw(k: KeyKind, raw: Uint8Array): Uint8Array {
+    switch (k.kind) {
+        case 'bool':
+            if (raw.length !== 1) return fail('bad Bool value');
+            return new Uint8Array([raw[0] !== 0 ? 1 : 0]);
+        case 'signed':
+        case 'unsigned':
+            if (raw.length !== k.width) return fail('bad integer value length');
+            return raw;
+        case 'float32':
+            if (raw.length !== 4) return fail('bad Float value');
+            return floatKey(view(raw).getFloat32(0, true), 4);
+        case 'float64':
+            if (raw.length !== 8) return fail('bad Double value');
+            return floatKey(view(raw).getFloat64(0, true), 8);
+        case 'utf8':
+            return raw;
+        case 'datetime':
+            return datetimeKey(new TextDecoder().decode(raw));
+    }
+}
+
+/** A bound of a range as a key, or undefined if there is none. */
+export type KeyBound = { key: Uint8Array; inclusive: boolean } | undefined;
+
+/** A bound of a range as a key, or undefined if the query has none. */
+export function keyBound(kind: KeyKind, value: KeyValue | undefined, inclusive: boolean): KeyBound {
+    return value === undefined ? undefined : { key: keyFromQuery(kind, value), inclusive };
+}
+
+/** True if the key is within the bounds. The index and the check on a feature use this same test. */
+export function withinBounds(kind: KeyKind, key: Uint8Array, lo: KeyBound, hi: KeyBound): boolean {
+    if (lo) {
+        const c = cmpKeys(kind, key, lo.key);
+        if (c < 0 || (c === 0 && !lo.inclusive)) return false;
+    }
+    if (hi) {
+        const c = cmpKeys(kind, key, hi.key);
+        if (c > 0 || (c === 0 && !hi.inclusive)) return false;
+    }
+    return true;
+}
+
 /** Key bytes for a query value, validated against the column's key kind. */
 export function keyFromQuery(k: KeyKind, v: KeyValue): Uint8Array {
     switch (k.kind) {

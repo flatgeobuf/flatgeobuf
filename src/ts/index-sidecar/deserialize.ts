@@ -6,7 +6,7 @@ import { ATTRIBUTE_HIT_OPTIONS, type FeatureHit, HttpReader } from '../http-read
 import type { Rect } from '../packedrtree.js';
 import { SidecarError } from './codec.js';
 import { DEFAULT_LIMIT, SidecarReader } from './reader.js';
-import { evaluateWhere, normalizeWhere, passes } from './where.js';
+import { candidateChunks, evaluateWhere, normalizeWhere } from './where.js';
 
 interface FeatureReader {
     header: HttpReader['header'];
@@ -89,13 +89,14 @@ export async function* deserializeWhere(input: Uint8Array | string, ctx: Deseria
     // The index questions and the spatial search are independent. The limit goes to the index only
     // when nothing else narrows the result afterwards.
     const [evaluated, bboxHits] = await Promise.all([
-        evaluateWhere(sidecar, conds, rect ? Number.POSITIVE_INFINITY : limit),
+        evaluateWhere(sidecar, conds, rect ? Number.POSITIVE_INFINITY : limit, !rect),
         rect ? reader.searchBbox(rect) : undefined,
     ]);
-    const { offsets, checks } = evaluated;
+    const { offsets, check } = evaluated;
 
-    // The hits to read, ascending by offset.
-    let hits: FeatureHit[];
+    // The hits to read, ascending by offset, and how to read some of them.
+    const header = reader.header;
+    let hits: FeatureHit[] | undefined;
     let read: (chunk: FeatureHit[]) => AsyncGenerator<{ id: number; feature: Feature }>;
     if (bboxHits) {
         // Keep the spatial hits that the attribute index also found; they carry feature lengths.
@@ -105,8 +106,7 @@ export async function* deserializeWhere(input: Uint8Array | string, ctx: Deseria
             .sort((a, b) => a[0] - b[0])
             .map(([offset, , length]): FeatureHit => [offset, offset, length]);
         read = (chunk) => reader.readHits(chunk, ATTRIBUTE_HIT_OPTIONS);
-    } else if (offsets) {
-        hits = offsets.map((offset): FeatureHit => [offset, offset, null]);
+    } else if (evaluated.served) {
         read = (chunk) => reader.selectOffsets(chunk.map((h) => h[0]));
     } else {
         throw new Error(
@@ -116,27 +116,38 @@ export async function* deserializeWhere(input: Uint8Array | string, ctx: Deseria
     }
 
     if (limit === Number.POSITIVE_INFINITY) {
-        for await (const { id, feature } of read(hits)) {
-            if (passes(checks, feature, reader.header)) yield fromFeature(id, feature, reader.header);
+        const all = hits ?? (offsets as number[]).map((offset): FeatureHit => [offset, offset, null]);
+        for await (const { id, feature } of read(all)) {
+            if (check(feature, header)) yield fromFeature(id, feature, header);
         }
         ctx.truncatedFn?.(false);
         return;
     }
 
-    // With a limit, read the hits in file order in growing chunks until there are more matches than
-    // the limit, so that the first `limit` matches are the same however the requests interleave. If
-    // the index was cut at `limit + 1` offsets, all of them are read and match, so that alone makes
-    // the result truncated.
+    // With a limit, read the hits in file order in growing parts until there are more matches than
+    // the limit, so that the first `limit` matches are the same however the requests interleave.
+    // The parts come from the index lazily: a part that is never asked for is never read. If the
+    // index was cut at `limit + 1` offsets, all of them match, so that alone makes the result
+    // truncated.
+    const parts: AsyncIterable<FeatureHit[]> = hits
+        ? slices(hits, limit + 1)
+        : mapChunks(candidateChunks(evaluated, limit + 1));
     const matches: { id: number; feature: Feature }[] = [];
-    let size = limit + 1;
-    for (let at = 0; at < hits.length && matches.length <= limit; at += size, size *= 2) {
-        const chunk: { id: number; feature: Feature }[] = [];
-        for await (const f of read(hits.slice(at, at + size))) {
-            if (passes(checks, f.feature, reader.header)) chunk.push(f);
-        }
-        chunk.sort((a, b) => a.id - b.id);
-        matches.push(...chunk);
+    for await (const part of parts) {
+        const found: { id: number; feature: Feature }[] = [];
+        for await (const f of read(part)) if (check(f.feature, header)) found.push(f);
+        found.sort((a, b) => a.id - b.id);
+        matches.push(...found);
+        if (matches.length > limit) break;
     }
-    for (const { id, feature } of matches.slice(0, limit)) yield fromFeature(id, feature, reader.header);
+    for (const { id, feature } of matches.slice(0, limit)) yield fromFeature(id, feature, header);
     ctx.truncatedFn?.(matches.length > limit);
+}
+
+async function* slices(hits: FeatureHit[], first: number): AsyncGenerator<FeatureHit[]> {
+    for (let at = 0, size = first; at < hits.length; at += size, size *= 2) yield hits.slice(at, at + size);
+}
+
+async function* mapChunks(chunks: AsyncGenerator<number[]>): AsyncGenerator<FeatureHit[]> {
+    for await (const offsets of chunks) yield offsets.map((offset): FeatureHit => [offset, offset, null]);
 }

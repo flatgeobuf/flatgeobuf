@@ -11,9 +11,11 @@ import {
     fail,
     type KeyKind,
     type KeyValue,
+    keyBound,
     keyFromQuery,
     keyKindForColumn,
     trigramKeys,
+    withinBounds,
 } from './codec.js';
 import {
     type ChildEntry,
@@ -81,6 +83,19 @@ export interface SidecarStats {
     rounds: number;
 }
 
+/**
+ * The posting list of one key, of which a prefix can be read: its size is known without reading it.
+ * Offsets are ascending, so a prefix holds the features that come first in the file.
+ */
+export interface ListCursor {
+    /** Number of features in the list. */
+    count: number;
+    /** Bytes of the list, 0 for a key of one feature, which is stored in the leaf. */
+    listBytes: number;
+    /** The first `n` offsets of the list, or all of them if there are fewer. Reads only that part. */
+    take(n: number): Promise<number[]>;
+}
+
 /** Bounds of a range query on a B-tree index. At most one lower and one upper bound. */
 export interface RangeBounds {
     gt?: KeyValue;
@@ -105,7 +120,6 @@ interface Idx extends SidecarIndexInfo {
     cacheBytes: number;
 }
 
-type Bound = { key: Uint8Array; inclusive: boolean } | undefined;
 type Range = readonly [offset: number, length: number];
 
 class ArrayRangeClient implements RangeClient {
@@ -129,10 +143,6 @@ function checkLimit(limit: number): void {
     if (limit !== Number.POSITIVE_INFINITY && !(Number.isInteger(limit) && limit >= 1)) {
         fail(`limit must be a positive integer or Infinity, not ${String(limit)}`);
     }
-}
-
-function toBound(kind: KeyKind, value: KeyValue | undefined, inclusive: boolean): Bound {
-    return value === undefined ? undefined : { key: keyFromQuery(kind, value), inclusive };
 }
 
 /**
@@ -284,6 +294,56 @@ export class SidecarReader {
 
     resetStats(): void {
         this.stats_ = { requests: 0, bytes: 0, rounds: 0 };
+    }
+
+    /**
+     * The key kind of the B-tree index on a column, or of the trigram index if `type` is
+     * `'trigram'`.
+     * @throws if the column has no such index, naming the indexes the sidecar has
+     */
+    indexKind(column: string, type: SidecarIndexType = 'btree'): KeyKind {
+        return this.require(column, type).kind;
+    }
+
+    /**
+     * The posting list of a key, to be read from its start in growing prefixes. Its size is known
+     * from the leaf entry, so this reads no list.
+     * @throws if the column has no B-tree index or the value does not fit its type
+     */
+    async eqCursor(column: string, value: KeyValue): Promise<ListCursor> {
+        const idx = this.require(column, 'btree');
+        const [entry] = await this.pointEntries(idx, [keyFromQuery(idx.kind, value)]);
+        return this.cursor(idx, entry);
+    }
+
+    /**
+     * The posting list of the rarest trigram of a pattern. Every feature that contains the pattern
+     * is in it, so it is a superset of the candidates, in file order, from which a prefix can be
+     * checked against the real predicate. Its count is zero if a trigram is not in the index, so no
+     * feature can match. Undefined if the pattern has fewer than 3 code points.
+     * @throws if the column has no trigram index
+     */
+    async trigramCursor(column: string, pattern: string): Promise<ListCursor | undefined> {
+        const idx = this.require(column, 'trigram');
+        if (caseFoldCodePoints(pattern).length < 3) return undefined;
+        let rarest: LeafEntry | undefined;
+        for (const e of await this.pointEntries(idx, trigramKeys(pattern))) {
+            if (!e) return this.cursor(idx, undefined);
+            if (!rarest || e.count < rarest.count) rarest = e;
+        }
+        return this.cursor(idx, rarest);
+    }
+
+    private cursor(idx: Idx, entry: LeafEntry | undefined): ListCursor {
+        if (!entry) return { count: 0, listBytes: 0, take: async () => [] };
+        return {
+            count: entry.count,
+            listBytes: entry.listLength ?? 0,
+            take: async (n) => {
+                const want = Math.min(n, entry.count);
+                return want < 1 ? [] : (await this.entryLists(idx, [entry], [want]))[0];
+            },
+        };
     }
 
     hasBtree(column: string): boolean {
@@ -504,21 +564,11 @@ export class SidecarReader {
         const idx = this.require(column, 'btree');
         if (bounds.gt !== undefined && bounds.gte !== undefined) fail('both gt and gte given');
         if (bounds.lt !== undefined && bounds.lte !== undefined) fail('both lt and lte given');
-        const lo = toBound(idx.kind, bounds.gte ?? bounds.gt, bounds.gte !== undefined);
-        const hi = toBound(idx.kind, bounds.lte ?? bounds.lt, bounds.lte !== undefined);
+        const lo = keyBound(idx.kind, bounds.gte ?? bounds.gt, bounds.gte !== undefined);
+        const hi = keyBound(idx.kind, bounds.lte ?? bounds.lt, bounds.lte !== undefined);
         if (idx.height === 0) return [];
 
-        const within = (key: Uint8Array): boolean => {
-            if (lo) {
-                const c = cmpKeys(idx.kind, key, lo.key);
-                if (c < 0 || (c === 0 && !lo.inclusive)) return false;
-            }
-            if (hi) {
-                const c = cmpKeys(idx.kind, key, hi.key);
-                if (c > 0 || (c === 0 && !hi.inclusive)) return false;
-            }
-            return true;
-        };
+        const within = (key: Uint8Array): boolean => withinBounds(idx.kind, key, lo, hi);
 
         // One batch per level; the leaf pages of a range are consecutive and share requests. With a
         // limit the pages are read in key order, a few per round, until there are enough entries.

@@ -168,6 +168,16 @@ A reader that keeps the internal pages in memory skips step 1 for later lookups.
   of a substring query may contain false positives, so a limit applies to the features that
   were checked and found to match, not to the candidates, unless the pattern is exactly 3 code
   points long and has a single trigram.
+- **Several conditions.** A reader that combines indexes SHOULD NOT read every posting list in
+  full when a limit applies: for a few common values that is megabytes of index to find 100
+  features. The count of a key is in its leaf entry, so the lists can be ranked without reading
+  them. A reader can read the short ones and intersect them, and check the remaining conditions
+  on the features it fetches, taking the offsets from the start of the shortest list because they
+  are in file order. A feature check MUST compare values the way the index does: build the key of
+  the value found in the feature as the writer builds the key of an indexed value (section 8,
+  including `-0` and NaN for floats and the instant for DateTime) and compare the key bytes, and
+  MUST NOT convert 64 bit integers to a floating point number first. A feature without a value
+  for the column is in no index and fails the condition.
 - **Parallel requests.** Requests that do not depend on each other MAY be issued
   together. A multi-key query, such as the trigram lookups of a substring query,
   can descend all keys level by level with one batch of requests per level, and
