@@ -116,9 +116,9 @@ fn open(sc: &[u8], data: &[u8]) -> SidecarReader<Cursor<Vec<u8>>> {
     open_with(Cursor::new(sc.to_vec()), data).unwrap()
 }
 
-/// Open with an arbitrary sidecar source, giving the reader the data file header and size.
+/// Open with an arbitrary sidecar source, giving the reader the data file header.
 fn open_with<R: RangeRead>(src: R, data: &[u8]) -> crate::Result<SidecarReader<R>> {
-    SidecarReader::open(src, data, data.len() as u64)
+    SidecarReader::open(src, data)
 }
 
 /// Reads features of an in-memory data file one at a time.
@@ -222,8 +222,6 @@ fn trigram_candidates_are_a_superset_and_exact_after_check() {
     let data = build(&rs, true);
     let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
     let mut r = open(&sc, &data);
-    // Requests are free, so the planner always prefers the index over a scan.
-    r.set_cost_model(CostModel::FREE);
     let all = scan(&data);
     let folded = |s: &str| super::codec::case_fold(s);
     let pats = [
@@ -236,13 +234,8 @@ fn trigram_candidates_are_a_superset_and_exact_after_check() {
         "a #0",
         "mega #02999",
     ];
-    let mut used_index = 0;
     for pat in pats {
-        // The planner scans when a pattern matches most features; nothing to check then.
-        let Some(cand) = r.substring("name", pat).unwrap() else {
-            continue;
-        };
-        used_index += 1;
+        let cand = r.substring("name", pat).unwrap().unwrap();
         let exp: Vec<u64> = all
             .iter()
             .filter(|x| folded(&x.2).contains(&folded(pat)))
@@ -263,11 +256,6 @@ fn trigram_candidates_are_a_superset_and_exact_after_check() {
             .collect();
         assert_eq!(checked, exp, "{pat:?}");
     }
-    assert!(
-        used_index >= 5,
-        "only {used_index} of {} patterns used the index",
-        pats.len()
-    );
     assert!(r.substring("name", "ab").unwrap().is_none());
     assert!(r.substring("name", "\u{c4}\u{e4}").unwrap().is_none());
 }
@@ -447,7 +435,6 @@ fn open_is_one_request_and_trigram_lookups_are_batched() {
     let mut r = open_with(src, &data).unwrap();
     assert_eq!(calls.get(), (1, 0), "open needs one read");
     assert_eq!(r.stats().requests, 1);
-    r.set_cost_model(CostModel::FREE);
     // A multi-trigram substring query descends all keys together: a few batches, however
     // many trigrams the pattern has.
     r.reset_stats();
@@ -483,28 +470,17 @@ fn short_reads_are_rejected() {
 }
 
 #[test]
-fn planner_chooses_between_index_and_scan() {
+fn substring_edge_cases_and_candidates() {
     let rs = rows(20_000);
     let data = build(&rs, true);
     let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
     let mut r = open(&sc, &data);
-    r.set_cost_model(CostModel::LOCAL);
-
-    assert_eq!(
-        r.plan_substring("name", "ab").unwrap(),
-        SubstringPlan::TooShort
-    );
-    assert_eq!(
-        r.plan_substring("name", "zzzq").unwrap(),
-        SubstringPlan::NoMatch
-    );
+    // Too short for a trigram index, with or without case folding changing the length.
+    assert_eq!(r.substring("name", "ab").unwrap(), None);
+    assert_eq!(r.substring("name", "").unwrap(), None);
+    // A trigram that is not in the index cannot match.
     assert_eq!(r.substring("name", "zzzq").unwrap(), Some(Vec::new()));
-
-    // A selective pattern uses the index.
-    match r.plan_substring("name", "#12345").unwrap() {
-        SubstringPlan::Lookup { max_candidates, .. } => assert!(max_candidates < 200),
-        p => panic!("{p:?}"),
-    }
+    // A selective pattern has few candidates, and they include the match.
     let all = scan(&data);
     let cand = r.substring("name", "#12345").unwrap().unwrap();
     let exp: Vec<u64> = all
@@ -514,43 +490,11 @@ fn planner_chooses_between_index_and_scan() {
         .collect();
     assert_eq!(exp.len(), 1);
     assert!(exp.iter().all(|o| cand.contains(o)));
-
-    // " #1" occurs in half of all names. Reading half of the features in merged ranges costs
-    // about as much as a scan, so either answer is fine, but an index answer must be complete.
-    if let Some(cand) = r.substring("name", " #1").unwrap() {
-        let exp = all.iter().filter(|x| x.2.contains(" #1")).map(|x| x.0);
-        assert!(exp.into_iter().all(|o| cand.contains(&o)));
-    }
-    // The estimate for reading every feature is about the size of the feature section, and
-    // grows with the number of candidates.
-    let section = (data.len() - all[0].0 as usize) as f64;
-    let every = r.estimate_fetch_cost(rs.len() as f64);
-    assert!(
-        every > 0.5 * section && every < 2.0 * section + 1e6,
-        "{every} vs {section}"
-    );
-    assert!(r.estimate_fetch_cost(10.0) < r.estimate_fetch_cost(1000.0));
-
-    // Planning fetches no posting list: only tree pages.
-    r.reset_stats();
-    r.plan_substring("name", "alpha beta").unwrap();
-    assert!(r.stats().bytes < 100_000, "{:?}", r.stats());
-}
-
-#[test]
-fn planner_scans_when_everything_matches_and_uses_the_index_for_one_candidate() {
-    let data = build(&rows(100), true);
-    let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
-    let mut r = open(&sc, &data);
-    // "#000" occurs in every name: reading all features one group at a time costs more than
-    // scanning them, with remote and with free requests.
-    assert!(r.substring("name", "#000").unwrap().is_none());
-    r.set_cost_model(CostModel::FREE);
-    assert!(r.substring("name", "#000").unwrap().is_none());
-    // One candidate is cheaper than the whole feature section either way.
-    assert!(r.substring("name", "#00042").unwrap().is_some());
-    r.set_cost_model(CostModel::REMOTE);
-    assert!(r.substring("name", "#00042").unwrap().is_some());
+    assert!(cand.len() < 200, "{}", cand.len());
+    // A pattern in half of all names is answered completely, with all of them as candidates.
+    let cand = r.substring("name", " #1").unwrap().unwrap();
+    let exp = all.iter().filter(|x| x.2.contains(" #1")).map(|x| x.0);
+    assert!(exp.into_iter().all(|o| cand.contains(&o)));
 }
 
 /// A source over an in-memory file that records the ranges it was asked for.
@@ -659,20 +603,6 @@ fn range_fetcher_rejects_bad_offsets() {
 }
 
 #[test]
-fn merge_gap_follows_the_cost_model() {
-    assert_eq!(CostModel::FREE.merge_gap(), 0);
-    assert_eq!(CostModel::LOCAL.merge_gap(), 512);
-    assert_eq!(CostModel::REMOTE.merge_gap(), 8192);
-    let data = build(&rows(100), true);
-    let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
-    let r = open(&sc, &data);
-    let cfg = r.fetch_config();
-    assert_eq!(cfg.merge_gap, 8192);
-    assert_eq!(cfg.parallel, 8);
-    assert!((64..=65_536).contains(&cfg.tail), "{}", cfg.tail);
-}
-
-#[test]
 fn read_header_and_open_without_the_data_file() {
     let data = build(&rows(300), true);
     let sc = sidecar(&data, &[IndexSpec::unique_btree("id")]);
@@ -687,21 +617,17 @@ fn read_header_and_open_without_the_data_file() {
     assert_eq!(&header[..8], &data[..8]);
     assert!(header.len() < data.len());
     // Extra bytes after the header are accepted and ignored.
-    let r = SidecarReader::open(
-        Cursor::new(sc.clone()),
-        &data[..4096.min(data.len())],
-        data.len() as u64,
-    );
+    let r = SidecarReader::open(Cursor::new(sc.clone()), &data[..4096.min(data.len())]);
     assert!(r.is_ok());
-    let mut r = SidecarReader::open(Cursor::new(sc), &header, data.len() as u64).unwrap();
+    let mut r = SidecarReader::open(Cursor::new(sc), &header).unwrap();
     assert_eq!(
         r.lookup("id", KeyValue::Int(-100 + 3 * 7)).unwrap().len(),
         1
     );
     // A truncated header is an error, not a panic.
-    assert!(SidecarReader::open(Cursor::new(Vec::new()), &header[..header.len() - 1], 1).is_err());
-    assert!(SidecarReader::open(Cursor::new(Vec::new()), &[], 1).is_err());
-    assert!(SidecarReader::open(Cursor::new(Vec::new()), b"not a flatgeobuf", 1).is_err());
+    assert!(SidecarReader::open(Cursor::new(Vec::new()), &header[..header.len() - 1]).is_err());
+    assert!(SidecarReader::open(Cursor::new(Vec::new()), &[]).is_err());
+    assert!(SidecarReader::open(Cursor::new(Vec::new()), b"not a flatgeobuf").is_err());
 }
 
 #[test]

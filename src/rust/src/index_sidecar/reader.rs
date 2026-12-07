@@ -22,6 +22,9 @@ const OPEN_PREFIX: u64 = 4096;
 const UPPER_CACHE_MAX: u64 = 4 * 1024 * 1024;
 /// Posting lists fetched per round after the rarest one.
 const LIST_BATCH: usize = 4;
+/// A further posting list is only fetched if it is shorter than this many bytes per remaining
+/// candidate, because reading a candidate feature costs about that much. A guess, not measured.
+const FEATURE_COST_BYTES: u64 = 512;
 
 /// Requests and bytes read from the sidecar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,69 +50,6 @@ struct Idx {
     height: u8,
 }
 
-/// Relative costs used to decide between using an index and scanning the data file. All costs
-/// are in bytes: reading a byte costs 1, and each round of requests adds `request_bytes`, the
-/// amount of data that could have been transferred in the time a request takes. Up to
-/// `parallel` requests of a batch are in flight at once and share one round.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CostModel {
-    pub request_bytes: f64,
-    /// Requests issued at the same time by the source, at least 1.
-    pub parallel: usize,
-}
-
-impl CostModel {
-    /// A remote file: a request costs as much as reading 64 KiB, 8 requests run at once.
-    pub const REMOTE: CostModel = CostModel {
-        request_bytes: 65_536.0,
-        parallel: 8,
-    };
-    /// A local file: a request costs as much as reading 512 bytes.
-    pub const LOCAL: CostModel = CostModel {
-        request_bytes: 512.0,
-        parallel: 1,
-    };
-    /// Requests cost nothing, so only bytes count.
-    pub const FREE: CostModel = CostModel {
-        request_bytes: 0.0,
-        parallel: 1,
-    };
-
-    /// Features closer together than this many bytes are read with one request: the extra
-    /// bytes cost less than a request.
-    pub fn merge_gap(&self) -> u64 {
-        (self.request_bytes / self.parallel.max(1) as f64) as u64
-    }
-}
-
-impl Default for CostModel {
-    fn default() -> Self {
-        CostModel::REMOTE
-    }
-}
-
-/// What is known about a substring query before any posting list is fetched.
-///
-/// The lists of the trigrams of one pattern are strongly correlated (the trigrams of a word
-/// occur together), so their sizes bound the number of candidates but cannot predict it: the
-/// rarest list can be many times longer than the final intersection. The decision between the
-/// index and a scan is therefore made by [`SidecarReader::substring`] from the real candidate
-/// count.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SubstringPlan {
-    /// The pattern has fewer than 3 code points, so the trigram index cannot be used.
-    TooShort,
-    /// A trigram of the pattern is not in the index: no feature can match.
-    NoMatch,
-    /// The index can answer the query.
-    Lookup {
-        /// Upper bound of the candidates: the count of the rarest trigram.
-        max_candidates: u64,
-        /// Bytes of the rarest posting list, which is always fetched.
-        first_list_bytes: u64,
-    },
-}
-
 pub struct SidecarReader<R: RangeRead> {
     src: R,
     prefix: Vec<u8>,
@@ -117,9 +57,6 @@ pub struct SidecarReader<R: RangeRead> {
     blob_start: u64,
     indexes: Vec<Idx>,
     stats: Stats,
-    features: u64,
-    avg_feature: f64,
-    costs: CostModel,
 }
 
 /// Check the start of a data file and return the bytes through the end of the header: the
@@ -169,26 +106,13 @@ impl<R: RangeRead> SidecarReader<R> {
     ///
     /// `header` is the start of the data file through the end of its header (magic bytes, size
     /// prefix and header; later bytes are ignored), for example from [`read_header`] or
-    /// [`RangeFeatureFetcher::header_bytes`]. It gives the column types. `data_size` is the
-    /// size of the whole data file in bytes, which the planner uses to estimate the size of a
-    /// feature; for HTTP it is the total in the `Content-Range` header.
+    /// [`RangeFeatureFetcher::header_bytes`]. It gives the column types.
     ///
     /// The sidecar cannot be checked against the data file: keeping the two files in step is
     /// up to the caller. Indexes of unknown kinds are skipped.
-    pub fn open(mut src: R, header: &[u8], data_size: u64) -> Result<Self> {
+    pub fn open(mut src: R, header: &[u8]) -> Result<Self> {
         let head = header_prefix(header)?;
         let header = size_prefixed_root_as_header(&head[8..])?;
-        let features = header.features_count();
-        let node = header.index_node_size();
-        let rtree = if node > 0 && features > 0 {
-            crate::packed_r_tree::PackedRTree::index_size(features as usize, node) as u64
-        } else {
-            0
-        };
-        let feature_bytes = data_size.saturating_sub(head.len() as u64 + rtree);
-        let avg_feature = feature_bytes
-            .checked_div(features)
-            .map_or(1.0, |b| b.max(1) as f64);
         let types: Vec<(String, ColumnType)> = header
             .columns()
             .map(|c| {
@@ -274,15 +198,7 @@ impl<R: RangeRead> SidecarReader<R> {
             blob_start: 12 + dsize,
             indexes,
             stats,
-            features,
-            avg_feature,
-            costs: CostModel::default(),
         })
-    }
-
-    /// Set the costs used by the planner. The default is [`CostModel::REMOTE`].
-    pub fn set_cost_model(&mut self, costs: CostModel) {
-        self.costs = costs;
     }
 
     pub fn stats(&self) -> Stats {
@@ -592,126 +508,37 @@ impl<R: RangeRead> SidecarReader<R> {
         Ok(())
     }
 
-    /// Bytes requested past the start of a feature, beyond the 4 byte size prefix, so that one
-    /// request usually covers the whole feature. A feature that is longer needs a second
-    /// request, so the tail is generous when requests are expensive and small when they are
-    /// cheap.
-    fn tail(&self) -> u64 {
-        let cap = self.costs.request_bytes.max(self.avg_feature);
-        (2.0 * self.avg_feature).min(cap).clamp(64.0, 65_536.0) as u64
-    }
-
-    /// How candidate features should be read, matching the planner's cost estimate.
-    pub fn fetch_config(&self) -> FetchConfig {
-        FetchConfig {
-            merge_gap: self.costs.merge_gap(),
-            tail: self.tail(),
-            max_span: 4 * 1024 * 1024,
-            parallel: self.costs.parallel.max(1),
-        }
-    }
-
-    /// Estimated cost of reading `c` features spread evenly over the data file with a
-    /// [`RangeFeatureFetcher`]. Features closer together than the merge gap share a request,
-    /// so the cost approaches that of reading the whole file as `c` grows.
-    pub fn estimate_fetch_cost(&self, c: f64) -> f64 {
-        if c <= 0.0 {
-            return 0.0;
-        }
-        let n = self.features.max(1) as f64;
-        let a = self.avg_feature;
-        let tail = self.tail() as f64;
-        let gap = self.costs.merge_gap() as f64;
-        // Candidates are modelled as random positions in the file, so the distance between the
-        // starts of neighbours is exponential with mean `spacing`. Two neighbours share a request
-        // when that distance is at most `reach`.
-        let spacing = (n * a / c).max(a);
-        let reach = gap + tail;
-        let split = (-reach / spacing).exp(); // chance that a gap is too large to merge
-        let groups = (c * split).max(1.0).min(c);
-        let merged = c - groups;
-        // Mean of the merged gaps, which are shorter than `reach`.
-        let merged_gap = if split < 1.0 {
-            (spacing - reach * split / (1.0 - split)).max(a)
-        } else {
-            a
-        };
-        let bytes = (merged * merged_gap + groups * tail + c * 4.0).min(n * a + groups * tail);
-        let rounds = (groups / self.costs.parallel.max(1) as f64).ceil();
-        rounds * self.costs.request_bytes + bytes
-    }
-
-    /// Look up the trigrams of a substring pattern, without fetching any posting list, and
-    /// report what the index knows: whether the pattern is usable and how many candidates
-    /// there can be at most.
-    pub fn plan_substring(&mut self, column: &str, pattern: &str) -> Result<SubstringPlan> {
-        let Some(idx) = self.find(column, IndexType::Trigram) else {
-            return fail(format!("no trigram index on {column:?}"));
-        };
-        Ok(self.plan_substring_inner(&idx, pattern)?.0)
-    }
-
-    fn plan_substring_inner(
-        &mut self,
-        idx: &Idx,
-        pattern: &str,
-    ) -> Result<(SubstringPlan, Vec<LeafEntry>)> {
-        let folded = case_fold(pattern);
-        if folded.chars().count() < 3 {
-            return Ok((SubstringPlan::TooShort, Vec::new()));
-        }
-        let mut entries = Vec::new();
-        for found in self.point_entries(idx, &trigrams(&folded))? {
-            match found {
-                Some(e) => entries.push(e),
-                None => return Ok((SubstringPlan::NoMatch, Vec::new())),
-            }
-        }
-        entries.sort_by_key(|e| e.count);
-        let plan = SubstringPlan::Lookup {
-            max_candidates: entries.first().map_or(0, |e| e.count),
-            first_list_bytes: entries.first().map_or(0, list_len),
-        };
-        Ok((plan, entries))
-    }
-
     /// Candidate feature offsets for a substring query on a String column with a trigram
-    /// index, ascending. Candidates must be checked against the real predicate.
-    ///
-    /// Returns `None` if the index should not be used: the pattern has fewer than 3 code
-    /// points, or reading the candidates costs more than scanning the data file (see
-    /// [`CostModel`]). A pattern that cannot match returns an empty list.
+    /// index, ascending, or `None` if the pattern has fewer than 3 code points so that the
+    /// index cannot be used. Candidates can be false positives: check the real predicate on
+    /// each feature. A pattern that cannot match returns an empty list.
     ///
     /// All trigrams are looked up together, one batch per tree level. The rarest posting
-    /// list is fetched first. Each further list is fetched only if the candidates it is
-    /// expected to remove are worth more than the cost of reading it. The decision to scan is
-    /// made from the real number of candidates after that.
+    /// list is fetched first. Further lists are fetched only while they are cheaper than the
+    /// candidates they can remove, taking a candidate to cost [`FEATURE_COST_BYTES`].
     pub fn substring(&mut self, column: &str, pattern: &str) -> Result<Option<Vec<u64>>> {
         let Some(idx) = self.find(column, IndexType::Trigram) else {
             return fail(format!("no trigram index on {column:?}"));
         };
-        let (plan, entries) = self.plan_substring_inner(&idx, pattern)?;
-        match plan {
-            SubstringPlan::TooShort => return Ok(None),
-            SubstringPlan::NoMatch => return Ok(Some(Vec::new())),
-            SubstringPlan::Lookup { .. } => {}
+        let folded = case_fold(pattern);
+        if folded.chars().count() < 3 {
+            return Ok(None);
         }
-        let n = self.features.max(1) as f64;
-        let req = self.costs.request_bytes;
-        let scan_cost = n * self.avg_feature + req;
+        let mut entries = Vec::new();
+        for found in self.point_entries(&idx, &trigrams(&folded))? {
+            match found {
+                Some(e) => entries.push(e),
+                None => return Ok(Some(Vec::new())),
+            }
+        }
+        entries.sort_by_key(|e| e.count);
         let mut cand = self.entry_lists(&idx, &entries[..1])?.remove(0);
         let mut next = 1;
         while next < entries.len() && !cand.is_empty() {
-            let c = cand.len() as f64;
+            let limit = cand.len() as u64 * FEATURE_COST_BYTES;
             let mut end = next;
-            while end < entries.len() && end - next < LIST_BATCH {
-                let e = &entries[end];
-                let after = c * (e.count as f64 / n).min(1.0);
-                let saved = self.estimate_fetch_cost(c) - self.estimate_fetch_cost(after);
-                let cost = list_len(e) as f64 + if end == next { req } else { 0.0 };
-                if saved <= cost {
-                    break;
-                }
+            while end < entries.len() && end - next < LIST_BATCH && list_len(&entries[end]) <= limit
+            {
                 end += 1;
             }
             if end == next {
@@ -721,9 +548,6 @@ impl<R: RangeRead> SidecarReader<R> {
                 cand = intersect(&cand, &list);
             }
             next = end;
-        }
-        if self.estimate_fetch_cost(cand.len() as f64) >= scan_cost {
-            return Ok(None);
         }
         Ok(Some(cand))
     }

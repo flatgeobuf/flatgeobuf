@@ -50,10 +50,6 @@ geo-types = "0.7.21"
 yocalhost = "0.5.0"
 
 [[example]]
-name = "index_sidecar_bench"
-required-features = ["index-sidecar"]
-
-[[example]]
 name = "index_sidecar_write"
 required-features = ["index-sidecar"]
 

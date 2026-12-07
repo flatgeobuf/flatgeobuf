@@ -12,8 +12,7 @@ mod writer;
 
 pub use codec::KeyValue;
 pub use reader::{
-    Bound, CostModel, FetchConfig, RangeFeatureFetcher, SidecarReader, Stats, SubstringPlan,
-    intersect, read_header,
+    Bound, FetchConfig, RangeFeatureFetcher, SidecarReader, Stats, intersect, read_header,
 };
 pub use tree::RangeRead;
 pub use writer::{IndexKind, IndexSpec, write_sidecar};
