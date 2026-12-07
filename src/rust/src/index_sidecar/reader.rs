@@ -2,8 +2,8 @@ use super::MAGIC;
 use super::codec::{KeyKind, KeyValue, case_fold, cmp_keys, fail, key_from_query, trigrams};
 use super::index_generated::{IndexType, Normalization, size_prefixed_root_as_directory};
 use super::tree::{
-    ChildEntry, LeafEntry, Loc, MAX_READ, RangeRead, decode_list, last_le, parse_internal,
-    parse_leaf,
+    ChildEntry, LeafEntry, Loc, MAX_OFFSET_VARINT, MAX_READ, RangeRead, decode_list_prefix,
+    last_le, parse_internal, parse_leaf,
 };
 use crate::error::{Error, Result};
 use crate::header_generated::{ColumnType, size_prefixed_root_as_header};
@@ -23,6 +23,13 @@ const OPEN_PREFIX: u64 = 4096;
 const EAGER_UPPER_MAX: u64 = 64 * 1024;
 /// Internal pages that are read one by one are kept in memory up to this many bytes.
 const UPPER_CACHE_MAX: u64 = 4 * 1024 * 1024;
+/// The number of results after which a reader stops, unless told otherwise with
+/// [`SidecarReader::set_limit`]. A query with more matches returns `limit + 1` of them, so the
+/// caller can tell that it was cut short. A very common key or a very short substring would
+/// otherwise select most of the file.
+pub const DEFAULT_LIMIT: usize = 100;
+/// Leaf pages read per round by a query with a limit, until it has enough entries.
+const LIMITED_PAGES_PER_ROUND: usize = 4;
 /// Posting lists fetched per round after the rarest one.
 const LIST_BATCH: usize = 4;
 /// A further posting list is only fetched if it is shorter than this many bytes per remaining
@@ -59,6 +66,7 @@ pub struct SidecarReader<R: RangeRead> {
     upper: Vec<Option<Vec<u8>>>,
     page_cache: std::collections::HashMap<(usize, u64), Vec<u8>>,
     page_cache_bytes: u64,
+    limit: usize,
     blob_start: u64,
     indexes: Vec<Idx>,
     stats: Stats,
@@ -202,10 +210,27 @@ impl<R: RangeRead> SidecarReader<R> {
             upper,
             page_cache: std::collections::HashMap::new(),
             page_cache_bytes: 0,
+            limit: DEFAULT_LIMIT,
             blob_start: 12 + dsize,
             indexes,
             stats,
         })
+    }
+
+    /// The most results of a query, [`DEFAULT_LIMIT`] by default; `usize::MAX` for no limit.
+    ///
+    /// A query that has more than `limit` matches returns `limit + 1` offsets, so that
+    /// `result.len() > limit` tells that it was cut short. [`lookup`](Self::lookup) and
+    /// [`substring`](Self::substring) then return the first offsets, and only that part of a
+    /// long posting list is read. [`range`](Self::range) returns those of the keys that sort
+    /// first and stops reading pages and lists beyond them.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.max(1);
+    }
+
+    /// The limit set with [`set_limit`](Self::set_limit).
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     pub fn stats(&self) -> Stats {
@@ -363,7 +388,15 @@ impl<R: RangeRead> SidecarReader<R> {
     }
 
     /// Feature offsets of several entries, with all posting lists fetched as one batch.
-    fn entry_lists(&mut self, idx: &Idx, entries: &[LeafEntry]) -> Result<Vec<Vec<u64>>> {
+    /// The posting lists of leaf entries. `wanted[i]`, if given, is the number of offsets needed
+    /// from the list of entry `i`: only the bytes of that many are read.
+    fn entry_lists(
+        &mut self,
+        idx: &Idx,
+        entries: &[LeafEntry],
+        wanted: Option<&[u64]>,
+    ) -> Result<Vec<Vec<u64>>> {
+        let want = |i: usize| wanted.map_or(entries[i].count, |w| w[i]);
         let mut out: Vec<Vec<u64>> = vec![Vec::new(); entries.len()];
         let mut ranges = Vec::new();
         let mut slot = Vec::new();
@@ -371,30 +404,41 @@ impl<R: RangeRead> SidecarReader<R> {
             match e.loc {
                 Loc::Inline(o) => out[i] = vec![o],
                 Loc::List { offset, length } => {
-                    ranges.push((idx.offset.saturating_add(offset), length));
+                    let bytes = length.min(want(i).saturating_mul(MAX_OFFSET_VARINT));
+                    ranges.push((idx.offset.saturating_add(offset), bytes));
                     slot.push(i);
                 }
             }
         }
         for (b, i) in self.read_many(&ranges)?.into_iter().zip(slot) {
-            out[i] = decode_list(&b, entries[i].count)?;
+            out[i] = decode_list_prefix(&b, entries[i].count, want(i))?;
         }
         Ok(out)
     }
 
-    /// Feature offsets of all features whose column equals `value`, ascending.
+    /// Feature offsets of the features whose column equals `value`, ascending: at most
+    /// `limit + 1` of them, see [`set_limit`](Self::set_limit).
     pub fn lookup(&mut self, column: &str, value: KeyValue) -> Result<Vec<u64>> {
         let Some(idx) = self.find(column, IndexType::BTree) else {
             return fail(format!("no B-tree index on {column:?}"));
         };
         let key = key_from_query(idx.kind, value)?;
         match self.point_entries(&idx, &[key])?.remove(0) {
-            Some(e) => Ok(self.entry_lists(&idx, &[e])?.remove(0)),
+            Some(e) => {
+                let want = self.want();
+                Ok(self.entry_lists(&idx, &[e], Some(&[want]))?.remove(0))
+            }
             None => Ok(Vec::new()),
         }
     }
 
-    /// Feature offsets of all features whose column lies within the bounds, ascending.
+    /// The number of offsets a query reads: one more than the limit.
+    fn want(&self) -> u64 {
+        (self.limit as u64).saturating_add(1)
+    }
+
+    /// Feature offsets of the features whose column lies within the bounds, ascending: at most
+    /// `limit + 1` of them, those of the smallest keys, see [`set_limit`](Self::set_limit).
     pub fn range(
         &mut self,
         column: &str,
@@ -412,24 +456,32 @@ impl<R: RangeRead> SidecarReader<R> {
             })
         };
         let (lo, hi) = (conv(lower)?, conv(upper)?);
+        let want = self.want();
         let mut entries = Vec::new();
+        let mut found = 0u64;
         if idx.height > 0 {
-            self.visit(
-                &idx,
-                idx.root_offset,
-                idx.root_length,
-                1,
-                &lo,
-                &hi,
-                &mut entries,
-            )?;
+            let mut walk = Walk {
+                lo: &lo,
+                hi: &hi,
+                want,
+                found: &mut found,
+                out: &mut entries,
+            };
+            self.visit(&idx, idx.root_offset, idx.root_length, 1, &mut walk)?;
         }
+        // The entries with the smallest keys that hold `want` offsets, and how much of each list.
         let mut out = Vec::new();
         let mut lists = Vec::new();
+        let mut taken = 0u64;
         for e in &entries {
+            if taken >= want {
+                break;
+            }
+            let n = e.count.min(want - taken);
+            taken += n;
             match e.loc {
                 Loc::Inline(o) => out.push(o),
-                Loc::List { offset, length } => lists.push((offset, length, e.count)),
+                Loc::List { offset, length } => lists.push((offset, length, e.count, n)),
             }
         }
         self.fetch_lists(&idx, &mut lists, &mut out)?;
@@ -438,27 +490,17 @@ impl<R: RangeRead> SidecarReader<R> {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn visit(
-        &mut self,
-        idx: &Idx,
-        off: u64,
-        len: u64,
-        level: u8,
-        lo: &Bound<Vec<u8>>,
-        hi: &Bound<Vec<u8>>,
-        out: &mut Vec<LeafEntry>,
-    ) -> Result<()> {
+    fn visit(&mut self, idx: &Idx, off: u64, len: u64, level: u8, w: &mut Walk) -> Result<()> {
         let page = self.pages(idx, &[(off, len)])?.remove(0);
         if level == idx.height {
-            return push_leaf(idx, &page, lo, hi, out);
+            return push_leaf(idx, &page, w);
         }
         let ch = parse_internal(&page, idx.kind, idx.length)?;
-        let first = match lo {
+        let first = match w.lo {
             Bound::Unbounded => 0,
             Bound::Included(k) | Bound::Excluded(k) => last_le(&ch, idx.kind, k).unwrap_or(0),
         };
-        let last = match hi {
+        let last = match w.hi {
             Bound::Unbounded => ch.len() - 1,
             Bound::Included(k) | Bound::Excluded(k) => match last_le(&ch, idx.kind, k) {
                 Some(i) => i,
@@ -471,32 +513,50 @@ impl<R: RangeRead> SidecarReader<R> {
         let sel = &ch[first..=last];
         let contiguous = sel
             .windows(2)
-            .all(|w| w[0].offset + w[0].length == w[1].offset);
+            .all(|p| p[0].offset + p[0].length == p[1].offset);
         if level + 1 == idx.height && contiguous {
-            // Consecutive leaf pages: one request.
-            let total: u64 = sel.iter().map(|c| c.length).sum();
-            let span = self.read(idx.offset.saturating_add(sel[0].offset), total)?;
-            let mut at = 0usize;
-            for c in sel {
-                let end = at + c.length as usize;
-                push_leaf(idx, &span[at..end], lo, hi, out)?;
-                at = end;
+            // Consecutive leaf pages: one request each time, a few pages at a time with a limit
+            // so that the pages beyond it are not read.
+            let per_round = if w.want == u64::MAX {
+                sel.len()
+            } else {
+                LIMITED_PAGES_PER_ROUND
+            };
+            for group in sel.chunks(per_round) {
+                if *w.found >= w.want {
+                    break;
+                }
+                let total: u64 = group.iter().map(|c| c.length).sum();
+                let span = self.read(idx.offset.saturating_add(group[0].offset), total)?;
+                let mut at = 0usize;
+                for c in group {
+                    let end = at + c.length as usize;
+                    push_leaf(idx, &span[at..end], w)?;
+                    at = end;
+                }
             }
         } else {
             for c in sel {
-                self.visit(idx, c.offset, c.length, level + 1, lo, hi, out)?;
+                if *w.found >= w.want {
+                    break;
+                }
+                self.visit(idx, c.offset, c.length, level + 1, w)?;
             }
         }
         Ok(())
     }
 
-    /// Read posting lists `(offset, length, count)` with nearby lists merged into one request.
+    /// Read the first `n` offsets of posting lists `(offset, length, count, n)`, with nearby
+    /// lists merged into one request.
     fn fetch_lists(
         &mut self,
         idx: &Idx,
-        lists: &mut [(u64, u64, u64)],
+        lists: &mut [(u64, u64, u64, u64)],
         out: &mut Vec<u64>,
     ) -> Result<()> {
+        for l in lists.iter_mut() {
+            l.1 = l.1.min(l.3.saturating_mul(MAX_OFFSET_VARINT));
+        }
         lists.sort_unstable();
         let mut spans = Vec::new();
         let mut i = 0;
@@ -518,7 +578,7 @@ impl<R: RangeRead> SidecarReader<R> {
         for (buf, &(i, j, start, _)) in self.read_many(&ranges)?.iter().zip(&spans) {
             for l in &lists[i..j] {
                 let a = (l.0 - start) as usize;
-                out.extend(decode_list(&buf[a..a + l.1 as usize], l.2)?);
+                out.extend(decode_list_prefix(&buf[a..a + l.1 as usize], l.2, l.3)?);
             }
         }
         Ok(())
@@ -528,6 +588,12 @@ impl<R: RangeRead> SidecarReader<R> {
     /// index, ascending, or `None` if the pattern has fewer than 3 code points so that the
     /// index cannot be used. Candidates can be false positives: check the real predicate on
     /// each feature. A pattern that cannot match returns an empty list.
+    ///
+    /// At most `limit + 1` candidates are returned, see [`set_limit`](Self::set_limit). Because
+    /// some candidates are not matches, a short result does not mean the real matches were
+    /// found: to get `limit` real matches, read all candidates (limit `usize::MAX`) and check
+    /// them in chunks. A pattern of 3 code points has one trigram, so only the start of its one
+    /// posting list is read.
     ///
     /// All trigrams are looked up together, one batch per tree level. The rarest posting
     /// list is fetched first. Further lists are fetched only while they are cheaper than the
@@ -548,7 +614,13 @@ impl<R: RangeRead> SidecarReader<R> {
             }
         }
         entries.sort_by_key(|e| e.count);
-        let mut cand = self.entry_lists(&idx, &entries[..1])?.remove(0);
+        if entries.len() == 1 {
+            let want = self.want();
+            return Ok(Some(
+                self.entry_lists(&idx, &entries, Some(&[want]))?.remove(0),
+            ));
+        }
+        let mut cand = self.entry_lists(&idx, &entries[..1], None)?.remove(0);
         let mut next = 1;
         while next < entries.len() && !cand.is_empty() {
             let limit = cand.len() as u64 * FEATURE_COST_BYTES;
@@ -560,11 +632,12 @@ impl<R: RangeRead> SidecarReader<R> {
             if end == next {
                 break;
             }
-            for list in self.entry_lists(&idx, &entries[next..end])? {
+            for list in self.entry_lists(&idx, &entries[next..end], None)? {
                 cand = intersect(&cand, &list);
             }
             next = end;
         }
+        cand.truncate(self.want().try_into().unwrap_or(usize::MAX));
         Ok(Some(cand))
     }
 }
@@ -576,26 +649,31 @@ fn list_len(e: &LeafEntry) -> u64 {
     }
 }
 
-fn push_leaf(
-    idx: &Idx,
-    page: &[u8],
-    lo: &Bound<Vec<u8>>,
-    hi: &Bound<Vec<u8>>,
-    out: &mut Vec<LeafEntry>,
-) -> Result<()> {
+/// What a range query is looking for, and what it has found so far.
+struct Walk<'a> {
+    lo: &'a Bound<Vec<u8>>,
+    hi: &'a Bound<Vec<u8>>,
+    /// Stop once this many offsets are known.
+    want: u64,
+    found: &'a mut u64,
+    out: &'a mut Vec<LeafEntry>,
+}
+
+fn push_leaf(idx: &Idx, page: &[u8], w: &mut Walk) -> Result<()> {
     for e in parse_leaf(page, idx.kind, idx.length)? {
-        let above = match lo {
+        let above = match w.lo {
             Bound::Unbounded => true,
             Bound::Included(k) => cmp_keys(idx.kind, &e.key, k) != Ordering::Less,
             Bound::Excluded(k) => cmp_keys(idx.kind, &e.key, k) == Ordering::Greater,
         };
-        let below = match hi {
+        let below = match w.hi {
             Bound::Unbounded => true,
             Bound::Included(k) => cmp_keys(idx.kind, &e.key, k) != Ordering::Greater,
             Bound::Excluded(k) => cmp_keys(idx.kind, &e.key, k) == Ordering::Less,
         };
         if above && below {
-            out.push(e);
+            *w.found += e.count;
+            w.out.push(e);
         }
     }
     Ok(())

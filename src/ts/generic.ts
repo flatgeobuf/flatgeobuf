@@ -55,6 +55,9 @@ function deserializeInput(
         }
         return deserializeWhere(input, ctx);
     }
+    if (ctx.limit !== undefined || ctx.truncatedFn !== undefined) {
+        throw new Error('The "limit" and "truncatedFn" options only apply together with "where"');
+    }
     if (ctx.seekableZstd) {
         if (input instanceof ReadableStream) {
             throw new Error('Seekable Zstandard input must be a byte array or URL');

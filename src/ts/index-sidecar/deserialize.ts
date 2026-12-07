@@ -1,10 +1,11 @@
 import { ArrayReader } from '../array-reader.js';
+import type { Feature } from '../flat-geobuf/feature.js';
 import type { DeserializeContext } from '../generic/deserialize.js';
 import type { IFeature } from '../generic/feature.js';
 import { ATTRIBUTE_HIT_OPTIONS, type FeatureHit, HttpReader } from '../http-reader.js';
 import type { Rect } from '../packedrtree.js';
 import { SidecarError } from './codec.js';
-import { SidecarReader } from './reader.js';
+import { DEFAULT_LIMIT, SidecarReader } from './reader.js';
 import { evaluateWhere, normalizeWhere, passes } from './where.js';
 
 interface FeatureReader {
@@ -52,6 +53,10 @@ async function openSidecar(
 export async function* deserializeWhere(input: Uint8Array | string, ctx: DeserializeContext): AsyncGenerator<IFeature> {
     const { rect, fromFeature, headerMetaFn, nocache = false, headers = {} } = ctx;
     const conds = normalizeWhere(ctx.where as NonNullable<typeof ctx.where>);
+    const limit = ctx.limit ?? DEFAULT_LIMIT;
+    if (limit !== Number.POSITIVE_INFINITY && !(Number.isInteger(limit) && limit >= 1)) {
+        throw new Error(`The "limit" option must be a positive integer or Infinity, not ${String(limit)}`);
+    }
 
     let reader: FeatureReader;
     let sidecar: SidecarReader;
@@ -81,31 +86,57 @@ export async function* deserializeWhere(input: Uint8Array | string, ctx: Deseria
     }
     if (headerMetaFn) headerMetaFn(reader.header);
 
-    // The index questions and the spatial search are independent.
+    // The index questions and the spatial search are independent. The limit goes to the index only
+    // when nothing else narrows the result afterwards.
     const [evaluated, bboxHits] = await Promise.all([
-        evaluateWhere(sidecar, conds),
+        evaluateWhere(sidecar, conds, rect ? Number.POSITIVE_INFINITY : limit),
         rect ? reader.searchBbox(rect) : undefined,
     ]);
     const { offsets, checks } = evaluated;
 
-    let source: AsyncGenerator<{ id: number; feature: Parameters<typeof passes>[1] }>;
+    // The hits to read, ascending by offset.
+    let hits: FeatureHit[];
+    let read: (chunk: FeatureHit[]) => AsyncGenerator<{ id: number; feature: Feature }>;
     if (bboxHits) {
         // Keep the spatial hits that the attribute index also found; they carry feature lengths.
         const wanted = offsets ? new Set(offsets) : undefined;
-        const hits = bboxHits
+        hits = bboxHits
             .filter(([offset]) => !wanted || wanted.has(offset))
             .sort((a, b) => a[0] - b[0])
             .map(([offset, , length]): FeatureHit => [offset, offset, length]);
-        source = reader.readHits(hits, ATTRIBUTE_HIT_OPTIONS);
+        read = (chunk) => reader.readHits(chunk, ATTRIBUTE_HIT_OPTIONS);
     } else if (offsets) {
-        source = reader.selectOffsets(offsets);
+        hits = offsets.map((offset): FeatureHit => [offset, offset, null]);
+        read = (chunk) => reader.selectOffsets(chunk.map((h) => h[0]));
     } else {
         throw new Error(
             'The "where" conditions cannot use the index: a "contains" pattern needs at least 3 characters, ' +
                 'or another condition or "rect" to narrow the features first',
         );
     }
-    for await (const { id, feature } of source) {
-        if (passes(checks, feature, reader.header)) yield fromFeature(id, feature, reader.header);
+
+    if (limit === Number.POSITIVE_INFINITY) {
+        for await (const { id, feature } of read(hits)) {
+            if (passes(checks, feature, reader.header)) yield fromFeature(id, feature, reader.header);
+        }
+        ctx.truncatedFn?.(false);
+        return;
     }
+
+    // With a limit, read the hits in file order in growing chunks until there are more matches than
+    // the limit, so that the first `limit` matches are the same however the requests interleave. If
+    // the index was cut at `limit + 1` offsets, all of them are read and match, so that alone makes
+    // the result truncated.
+    const matches: { id: number; feature: Feature }[] = [];
+    let size = limit + 1;
+    for (let at = 0; at < hits.length && matches.length <= limit; at += size, size *= 2) {
+        const chunk: { id: number; feature: Feature }[] = [];
+        for await (const f of read(hits.slice(at, at + size))) {
+            if (passes(checks, f.feature, reader.header)) chunk.push(f);
+        }
+        chunk.sort((a, b) => a.id - b.id);
+        matches.push(...chunk);
+    }
+    for (const { id, feature } of matches.slice(0, limit)) yield fromFeature(id, feature, reader.header);
+    ctx.truncatedFn?.(matches.length > limit);
 }

@@ -15,7 +15,16 @@ import {
     keyKindForColumn,
     trigramKeys,
 } from './codec.js';
-import { type ChildEntry, decodeList, intersect, type LeafEntry, lastLe, parseInternal, parseLeaf } from './tree.js';
+import {
+    type ChildEntry,
+    decodeListPrefix,
+    intersect,
+    type LeafEntry,
+    lastLe,
+    MAX_OFFSET_VARINT,
+    parseInternal,
+    parseLeaf,
+} from './tree.js';
 
 /** Magic bytes of a sidecar: `fgx`, major version 1, `fgx`, patch level 0. The patch level is ignored. */
 const MAGIC = [0x66, 0x67, 0x78, 0x01, 0x66, 0x67, 0x78];
@@ -34,6 +43,14 @@ const EAGER_UPPER_MAX = 64 * 1024;
 const UPPER_CACHE_MAX = 4 * 1024 * 1024;
 /** Requests of one batch that are in flight at once. */
 const MAX_CONCURRENT = 8;
+/**
+ * The number of results of a query after which the readers stop, unless the caller asks for more.
+ * A query that has more matches returns `limit + 1` of them, so the caller can tell that it was cut
+ * short. A very common key or a very short substring would otherwise select most of the file.
+ */
+export const DEFAULT_LIMIT = 100;
+/** Leaf and internal pages fetched per round by a query with a limit, until it has enough entries. */
+const LIMITED_PAGES_PER_ROUND = 4;
 /** Posting lists fetched per round after the rarest one. */
 const LIST_BATCH = 4;
 /**
@@ -106,6 +123,12 @@ function toSafe(v: bigint, what: string): number {
 
 function isRange(r: Range): boolean {
     return Number.isSafeInteger(r[0]) && Number.isSafeInteger(r[1]) && r[0] >= 0 && r[1] >= 0 && r[1] <= MAX_READ;
+}
+
+function checkLimit(limit: number): void {
+    if (limit !== Number.POSITIVE_INFINITY && !(Number.isInteger(limit) && limit >= 1)) {
+        fail(`limit must be a positive integer or Infinity, not ${String(limit)}`);
+    }
 }
 
 function toBound(kind: KeyKind, value: KeyValue | undefined, inclusive: boolean): Bound {
@@ -431,39 +454,53 @@ export class SidecarReader {
     }
 
     /** Feature offsets of several entries, with all posting lists fetched as one batch. */
-    private async entryLists(idx: Idx, entries: readonly LeafEntry[]): Promise<number[][]> {
+    /**
+     * The posting lists of leaf entries. With `wanted`, only the first `wanted[i]` offsets of the
+     * list of entry `i` are read, which for a long list is a small part of its bytes.
+     */
+    private async entryLists(idx: Idx, entries: readonly LeafEntry[], wanted?: readonly number[]): Promise<number[][]> {
         const out: number[][] = new Array(entries.length);
         const ranges: Range[] = [];
         const slot: number[] = [];
         entries.forEach((e, i) => {
             if (e.inline !== undefined) out[i] = [e.inline];
             else {
-                ranges.push([idx.offset + (e.listOffset as number), e.listLength as number]);
+                const n = wanted?.[i] ?? e.count;
+                const bytes = Math.min(e.listLength as number, n * MAX_OFFSET_VARINT);
+                ranges.push([idx.offset + (e.listOffset as number), bytes]);
                 slot.push(i);
             }
         });
         (await this.readMany(ranges, COALESCE_GAP)).forEach((b, k) => {
-            out[slot[k]] = decodeList(b, entries[slot[k]].count);
+            const i = slot[k];
+            out[i] = decodeListPrefix(b, entries[i].count, wanted?.[i] ?? entries[i].count);
         });
         return out;
     }
 
     /**
-     * Feature offsets of all features whose column equals `value`, ascending.
+     * Feature offsets of the features whose column equals `value`, ascending. If more than `limit`
+     * features match, the result holds the first `limit + 1` of them and only that part of the list
+     * is read. Pass `Infinity` for all of them.
      * @throws if the column has no B-tree index or the value does not fit its type
      */
-    async lookup(column: string, value: KeyValue): Promise<number[]> {
+    async lookup(column: string, value: KeyValue, limit: number = DEFAULT_LIMIT): Promise<number[]> {
+        checkLimit(limit);
         const idx = this.require(column, 'btree');
         const key = keyFromQuery(idx.kind, value);
         const [entry] = await this.pointEntries(idx, [key]);
-        return entry ? (await this.entryLists(idx, [entry]))[0] : [];
+        return entry ? (await this.entryLists(idx, [entry], [limit + 1]))[0] : [];
     }
 
     /**
-     * Feature offsets of all features whose column lies within the bounds, ascending.
+     * Feature offsets of the features whose column lies within the bounds, ascending. If more than
+     * `limit` features match, the result holds `limit + 1` of them, those with the smallest keys,
+     * and the pages and lists beyond them are not read. Pass `Infinity` for all of them.
      * @throws if the column has no B-tree index or a value does not fit its type
      */
-    async range(column: string, bounds: RangeBounds): Promise<number[]> {
+    async range(column: string, bounds: RangeBounds, limit: number = DEFAULT_LIMIT): Promise<number[]> {
+        checkLimit(limit);
+        const want = limit + 1;
         const idx = this.require(column, 'btree');
         if (bounds.gt !== undefined && bounds.gte !== undefined) fail('both gt and gte given');
         if (bounds.lt !== undefined && bounds.lte !== undefined) fail('both lt and lte given');
@@ -483,33 +520,53 @@ export class SidecarReader {
             return true;
         };
 
-        // One batch per level; the leaf pages of a range are consecutive and share requests.
-        let level: Range[] = [[idx.rootOffset, idx.rootLength]];
+        // One batch per level; the leaf pages of a range are consecutive and share requests. With a
+        // limit the pages are read in key order, a few per round, until there are enough entries.
+        const perRound = Number.isFinite(want) ? LIMITED_PAGES_PER_ROUND : Number.POSITIVE_INFINITY;
         const entries: LeafEntry[] = [];
-        for (let lv = 1; lv <= idx.height && level.length > 0; lv++) {
-            const bufs = await this.pages(idx, level);
-            if (lv === idx.height) {
-                for (const b of bufs)
-                    for (const e of parseLeaf(b, idx.kind, idx.length)) if (within(e.key)) entries.push(e);
-                break;
+        let found = 0;
+        const walk = async (level: Range[], lv: number): Promise<void> => {
+            for (let from = 0; from < level.length && found < want; from += perRound) {
+                const bufs = await this.pages(idx, level.slice(from, from + perRound));
+                if (lv === idx.height) {
+                    for (const b of bufs) {
+                        for (const e of parseLeaf(b, idx.kind, idx.length)) {
+                            if (within(e.key)) {
+                                entries.push(e);
+                                found += e.count;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                const next: Range[] = [];
+                for (const b of bufs) {
+                    const ch: ChildEntry[] = parseInternal(b, idx.kind, idx.length);
+                    const first = lo ? Math.max(lastLe(ch, idx.kind, lo.key), 0) : 0;
+                    const last = hi ? lastLe(ch, idx.kind, hi.key) : ch.length - 1;
+                    for (let i = first; i <= last; i++) next.push([ch[i].offset, ch[i].length]);
+                }
+                await walk(next, lv + 1);
             }
-            const next: Range[] = [];
-            for (const b of bufs) {
-                const ch: ChildEntry[] = parseInternal(b, idx.kind, idx.length);
-                const first = lo ? Math.max(lastLe(ch, idx.kind, lo.key), 0) : 0;
-                const last = hi ? lastLe(ch, idx.kind, hi.key) : ch.length - 1;
-                for (let i = first; i <= last; i++) next.push([ch[i].offset, ch[i].length]);
-            }
-            level = next;
-        }
+        };
+        await walk([[idx.rootOffset, idx.rootLength]], 1);
 
+        // The entries with the smallest keys that hold `want` offsets, and the part of the last list needed.
         const out: number[] = [];
         const lists: LeafEntry[] = [];
+        const wanted: number[] = [];
+        let taken = 0;
         for (const e of entries) {
+            if (taken >= want) break;
+            const n = Math.min(e.count, want - taken);
+            taken += n;
             if (e.inline !== undefined) out.push(e.inline);
-            else lists.push(e);
+            else {
+                lists.push(e);
+                wanted.push(n);
+            }
         }
-        for (const l of await this.entryLists(idx, lists)) for (const o of l) out.push(o);
+        for (const l of await this.entryLists(idx, lists, wanted)) for (const o of l) out.push(o);
         out.sort((a, b) => a - b);
         return out.filter((o, i) => i === 0 || o !== out[i - 1]);
     }
@@ -519,11 +576,18 @@ export class SidecarReader {
      * ascending, or undefined if the pattern has fewer than 3 code points so the index cannot
      * be used. Candidates can be false positives: check the real predicate on each feature.
      *
+     * At most `limit + 1` candidates are returned, the first ones in offset order. Because some
+     * candidates are not matches, a short result does not mean the real matches were all found:
+     * to get `limit` real matches, check candidates in chunks of the full list (`limit` `Infinity`),
+     * as the `where` option does. For a pattern of 3 code points only the start of the one posting
+     * list is read.
+     *
      * All trigrams are looked up together, one batch per tree level. The rarest posting list is
      * fetched first; further lists only while they are cheaper than the candidates they remove.
      * @throws if the column has no trigram index
      */
-    async substring(column: string, pattern: string): Promise<number[] | undefined> {
+    async substring(column: string, pattern: string, limit: number = DEFAULT_LIMIT): Promise<number[] | undefined> {
+        checkLimit(limit);
         const idx = this.require(column, 'trigram');
         if (caseFoldCodePoints(pattern).length < 3) return undefined;
         const found = await this.pointEntries(idx, trigramKeys(pattern));
@@ -533,6 +597,7 @@ export class SidecarReader {
             entries.push(e);
         }
         entries.sort((a, b) => a.count - b.count);
+        if (entries.length === 1) return (await this.entryLists(idx, entries, [limit + 1]))[0];
         let cand = (await this.entryLists(idx, [entries[0]]))[0];
         let next = 1;
         while (next < entries.length && cand.length > 0) {
@@ -548,7 +613,7 @@ export class SidecarReader {
             for (const list of await this.entryLists(idx, batch)) cand = intersect(cand, list);
             if (!worthwhile) break;
         }
-        return cand;
+        return cand.slice(0, limit + 1);
     }
 }
 

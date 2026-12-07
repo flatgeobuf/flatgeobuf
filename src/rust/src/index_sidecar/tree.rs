@@ -79,6 +79,36 @@ pub(crate) fn decode_list(buf: &[u8], count: u64) -> Result<Vec<u64>> {
     Ok(out)
 }
 
+/// The most bytes a varint of a feature offset takes: offsets are below 2^56 in practice, and
+/// this bound is only used to size a read of the start of a long posting list.
+pub(crate) const MAX_OFFSET_VARINT: u64 = 10;
+
+/// The first `n` feature offsets of a posting list of `count` offsets, from a buffer that holds
+/// at least their bytes. The rest of the list is not checked; if `n` covers the whole list this
+/// is [`decode_list`] and checks all of it.
+pub(crate) fn decode_list_prefix(buf: &[u8], count: u64, n: u64) -> Result<Vec<u64>> {
+    if n >= count {
+        return decode_list(buf, count);
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    let mut pos = 0;
+    let mut prev = 0u64;
+    for i in 0..n {
+        let v = get_varint(buf, &mut pos)?;
+        if i > 0 && v == 0 {
+            return fail("posting list is not strictly ascending");
+        }
+        prev = if i == 0 {
+            v
+        } else {
+            prev.checked_add(v)
+                .ok_or_else(|| crate::Error::IndexSidecar("posting list overflow".into()))?
+        };
+        out.push(prev);
+    }
+    Ok(out)
+}
+
 fn entry_head(key: &[u8]) -> Vec<u8> {
     let mut e = Vec::new();
     put_varint(&mut e, key.len() as u64);

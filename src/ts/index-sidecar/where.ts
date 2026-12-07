@@ -2,7 +2,7 @@ import type { Feature } from '../flat-geobuf/feature.js';
 import type { IProperties } from '../generic/feature.js';
 import { parseProperties } from '../generic/feature.js';
 import type { HeaderMeta } from '../header-meta.js';
-import { caseFold, type KeyValue } from './codec.js';
+import { caseFold, caseFoldCodePoints, type KeyValue } from './codec.js';
 import type { SidecarReader } from './reader.js';
 import { intersect } from './tree.js';
 
@@ -90,10 +90,21 @@ export function normalizeWhere(where: Where): Condition[] {
     });
 }
 
+/**
+ * A pattern of exactly 3 code points has one trigram, and a feature has that trigram if and only if
+ * its case folded value contains the case folded pattern. The index then lists the matches
+ * themselves, not candidates, unless the comparison is case sensitive, so a limit can be applied
+ * to the list.
+ */
+function isExactTrigram(c: Condition): boolean {
+    return !c.caseSensitive && caseFoldCodePoints(c.contains as string).length === 3;
+}
+
 export interface EvaluatedWhere {
     /**
      * Feature offsets that satisfy all conditions an index served, ascending. Undefined if no
-     * condition could use an index.
+     * condition could use an index. If `limit` was given and applied, it holds at most `limit + 1`
+     * offsets.
      */
     offsets: number[] | undefined;
     /** Checks to run on each fetched feature, for conditions the index only narrows. */
@@ -122,16 +133,32 @@ function containsCheck(c: Condition): (properties: IProperties) => boolean {
  * A `contains` pattern of fewer than 3 characters cannot use a trigram index. It is checked on
  * the fetched features instead, which needs another condition, or a rectangle, to narrow them.
  */
-export async function evaluateWhere(sidecar: SidecarReader, conds: Condition[]): Promise<EvaluatedWhere> {
+export async function evaluateWhere(
+    sidecar: SidecarReader,
+    conds: Condition[],
+    limit: number = Number.POSITIVE_INFINITY,
+): Promise<EvaluatedWhere> {
+    // The limit can be handed to the index only when one condition decides the result: cutting the
+    // sets of several conditions before intersecting them would lose matches. A substring that
+    // needs checking cannot be cut either, since some of its candidates are not matches.
+    const alone = conds.length === 1;
     const sets = await Promise.all(
         conds.map(async (c) => {
             switch (conditionKind(c)) {
                 case 'eq':
-                    return sidecar.lookup(c.column, c.eq as KeyValue);
+                    return sidecar.lookup(c.column, c.eq as KeyValue, alone ? limit : Number.POSITIVE_INFINITY);
                 case 'range':
-                    return sidecar.range(c.column, { gt: c.gt, gte: c.gte, lt: c.lt, lte: c.lte });
+                    return sidecar.range(
+                        c.column,
+                        { gt: c.gt, gte: c.gte, lt: c.lt, lte: c.lte },
+                        alone ? limit : Number.POSITIVE_INFINITY,
+                    );
                 case 'contains':
-                    return sidecar.substring(c.column, c.contains as string);
+                    return sidecar.substring(
+                        c.column,
+                        c.contains as string,
+                        alone && isExactTrigram(c) ? limit : Number.POSITIVE_INFINITY,
+                    );
             }
         }),
     );

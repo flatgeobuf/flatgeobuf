@@ -32,6 +32,25 @@ export interface DeserializeOptions {
      */
     where?: Where;
     /**
+     * With `where`: the most features to return, 100 by default; `Infinity` for no limit. If more
+     * features match, only `limit` of them are returned and `truncatedFn` is told. A query that
+     * matches very many features, such as a short substring, would otherwise read most of the
+     * file. Without `where` this option is an error.
+     *
+     * Features are returned in file order (by offset). When the result is cut it holds the first
+     * matches in file order, with one exception: if the only condition is a range (`gt`, `gte`,
+     * `lt` or `lte`), the index is read only as far as the smallest column values, and the result
+     * holds `limit` of the `limit + 1` matches with the smallest values. Which of them is not
+     * specified.
+     */
+    limit?: number;
+    /**
+     * With `where`: called once, when the query has finished, with `true` if more than `limit`
+     * features matched (so the result is incomplete) and `false` otherwise. Not called if the
+     * consumer stops early or the query fails.
+     */
+    truncatedFn?: (truncated: boolean) => void;
+    /**
      * Where to read the index sidecar from: a URL, the bytes, or a range client. Defaults to the
      * input URL with `.fgx` appended.
      */

@@ -82,7 +82,7 @@ describe('sidecars written by the Rust implementation', () => {
                     ['gte', 'lte'],
                     ['gt', 'lt'],
                 ] as const) {
-                    const got = await r.range('name', { [lo]: a, [hi]: b });
+                    const got = await r.range('name', { [lo]: a, [hi]: b }, Number.POSITIVE_INFINITY);
                     const want = offsetsWhere(countries, (p) => {
                         const n = p.name as string;
                         // Strings order bytewise, which equals code point order for these ASCII probes.
@@ -94,15 +94,19 @@ describe('sidecars written by the Rust implementation', () => {
                 }
             }
         }
-        expect((await r.range('name', {})).length).toBe(names.length);
-        expect((await r.range('name', { gte: 'M' })).length).toBe(names.filter((n) => n >= 'M').length);
-        expect((await r.range('name', { lt: 'M' })).length).toBe(names.filter((n) => n < 'M').length);
+        expect((await r.range('name', {}, Number.POSITIVE_INFINITY)).length).toBe(names.length);
+        expect((await r.range('name', { gte: 'M' }, Number.POSITIVE_INFINITY)).length).toBe(
+            names.filter((n) => n >= 'M').length,
+        );
+        expect((await r.range('name', { lt: 'M' }, Number.POSITIVE_INFINITY)).length).toBe(
+            names.filter((n) => n < 'M').length,
+        );
     });
 
     it('finds substring candidates that include every true match, ignoring case', async () => {
         const r = await SidecarReader.open(file('countries.fgb.fgx'), countries.columns);
         for (const pattern of ['stan', 'STAN', 'land', 'ia', 'United', 'and', 'Rep', 'zzz', 'antarc', 'republic of']) {
-            const cand = await r.substring('name', pattern);
+            const cand = await r.substring('name', pattern, Number.POSITIVE_INFINITY);
             const want = offsetsWhere(countries, (p) => caseFold(p.name as string).includes(caseFold(pattern)));
             if (caseFold(pattern).length < 3) {
                 expect(cand).toBeUndefined();
@@ -125,14 +129,14 @@ describe('sidecars written by the Rust implementation', () => {
             expect(await r.lookup('FIPS', f.properties.FIPS as string)).toEqual([f.offset]);
         }
         // STATE has few keys with long posting lists.
-        const tx = await r.lookup('STATE', 'TX');
+        const tx = await r.lookup('STATE', 'TX', Number.POSITIVE_INFINITY);
         expect(tx).toEqual(sorted(offsetsWhere(us, (p) => p.STATE === 'TX')));
         expect(tx.length).toBeGreaterThan(200);
-        const cand = (await r.substring('NAME', 'Washington')) as number[];
+        const cand = (await r.substring('NAME', 'Washington', Number.POSITIVE_INFINITY)) as number[];
         const want = offsetsWhere(us, (p) => (p.NAME as string).includes('Washington'));
         expect(want.length).toBeGreaterThan(5);
         for (const o of want) expect(cand).toContain(o);
-        const range = await r.range('FIPS', { gte: '48000', lt: '49000' });
+        const range = await r.range('FIPS', { gte: '48000', lt: '49000' }, Number.POSITIVE_INFINITY);
         expect(range).toEqual(
             sorted(offsetsWhere(us, (p) => (p.FIPS as string) >= '48000' && (p.FIPS as string) < '49000')),
         );
@@ -190,10 +194,10 @@ describe('sidecars written by the Rust implementation', () => {
             expect(await r.lookup('EAS_ID', f.properties.EAS_ID as number)).toEqual([f.offset]);
             expect(await r.lookup('AREA', f.properties.AREA as number)).toEqual([f.offset]);
         }
-        const big = await r.range('AREA', { gt: 250000 });
+        const big = await r.range('AREA', { gt: 250000 }, Number.POSITIVE_INFINITY);
         expect(big).toEqual(sorted(offsetsWhere(poly, (p) => (p.AREA as number) > 250000)));
         for (const pattern of ['350434', '3504341', '043', '35043369']) {
-            const cand = (await r.substring('PRFEDEA', pattern)) as number[];
+            const cand = (await r.substring('PRFEDEA', pattern, Number.POSITIVE_INFINITY)) as number[];
             const want = offsetsWhere(poly, (p) => (p.PRFEDEA as string).includes(pattern));
             expect(want.length).toBeGreaterThan(0);
             for (const o of want) expect(cand, pattern).toContain(o);
@@ -243,7 +247,7 @@ describe('trees of every shape', () => {
             const lookup = (v: number) => sorted(rows.filter((x) => x.v === v).map((x) => x.offset));
             for (let i = 0; i < 60; i++) {
                 const v = rand(Math.max(c.n, 2)) * 3 - 100 + (i % 3 === 0 ? 1 : 0);
-                expect(await r.lookup('v', v), `lookup ${v}`).toEqual(lookup(v));
+                expect(await r.lookup('v', v, Number.POSITIVE_INFINITY), `lookup ${v}`).toEqual(lookup(v));
             }
             for (let i = 0; i < 40; i++) {
                 const a = rand(Math.max(c.n, 2) * 3) - 120;
@@ -253,7 +257,7 @@ describe('trees of every shape', () => {
                     ['gt', 'lt'],
                     ['gte', 'lt'],
                 ] as const) {
-                    const got = await r.range('v', { [lo]: a, [hi]: b });
+                    const got = await r.range('v', { [lo]: a, [hi]: b }, Number.POSITIVE_INFINITY);
                     const want = sorted(
                         rows
                             .filter((x) => (lo === 'gte' ? x.v >= a : x.v > a) && (hi === 'lte' ? x.v <= b : x.v < b))
@@ -262,7 +266,7 @@ describe('trees of every shape', () => {
                     expect(got, `${lo} ${a} ${hi} ${b}`).toEqual(want);
                 }
             }
-            expect(await r.range('v', {})).toEqual(sorted(rows.map((x) => x.offset)));
+            expect(await r.range('v', {}, Number.POSITIVE_INFINITY)).toEqual(sorted(rows.map((x) => x.offset)));
             expect(await r.range('v', { gt: 5, lt: 5 })).toEqual([]);
             expect(await r.range('v', { gt: 10, lt: 5 })).toEqual([]);
         },
@@ -365,9 +369,9 @@ describe('trees of every shape', () => {
             expect(await r.lookup('k', key(12_000))).toEqual([]);
             expect(await r.lookup('k', 'zzz')).toEqual([]);
             expect(await r.lookup('k', '')).toEqual([]);
-            const got = await r.range('k', { gte: key(2_500), lt: key(2_700) });
+            const got = await r.range('k', { gte: key(2_500), lt: key(2_700) }, Number.POSITIVE_INFINITY);
             expect(got).toEqual(Array.from({ length: 200 }, (_, i) => (2_500 + i) * 100));
-            expect((await r.range('k', {})).length).toBe(12_000);
+            expect((await r.range('k', {}, Number.POSITIVE_INFINITY)).length).toBe(12_000);
         });
 
         it('recovers after a failed request', async () => {
@@ -389,7 +393,7 @@ describe('trees of every shape', () => {
         const { rows, bytes, columns } = makeInt(4000, false, 8, 4);
         const r = await SidecarReader.open(new Recording(bytes), columns);
         r.resetStats();
-        const got = await r.range('v', { gte: 100, lt: 6000 });
+        const got = await r.range('v', { gte: 100, lt: 6000 }, Number.POSITIVE_INFINITY);
         expect(got).toEqual(sorted(rows.filter((x) => x.v >= 100 && x.v < 6000).map((x) => x.offset)));
         expect(got.length).toBeGreaterThan(1900);
         // 240 leaf pages and their posting data come in a handful of requests, not hundreds.
@@ -415,13 +419,148 @@ describe('trees of every shape', () => {
         const client = new Recording(bytes);
         const r = await SidecarReader.open(client, [column('name', ColumnType.String)]);
         r.resetStats();
-        const cand = (await r.substring('name', 'alpha beta #1')) as number[];
+        const cand = (await r.substring('name', 'alpha beta #1', Number.POSITIVE_INFINITY)) as number[];
         const want = rows.filter((x) => x.name.includes('alpha beta #1')).map((x) => x.offset);
         for (const o of want) expect(cand).toContain(o);
         expect(cand.length).toBeLessThan(rows.length / 4);
         // Thirteen trigrams, a tree of several levels: far fewer requests than keys times levels.
         expect(r.stats.rounds).toBeLessThanOrEqual(8);
         expect(r.stats.requests).toBeLessThanOrEqual(12);
+    });
+});
+
+describe('limit', () => {
+    const intKind = keyKindForColumn(ColumnType.Int) as NonNullable<ReturnType<typeof keyKindForColumn>>;
+    // 5 keys with 3000 features each, so every key has a long posting list, and 400 keys with one.
+    const entries = [
+        ...Array.from({ length: 5 }, (_, k) => ({
+            key: keyFromQuery(intKind, k),
+            offsets: Array.from({ length: 3000 }, (_, i) => i * 1000 + k),
+        })),
+        ...Array.from({ length: 400 }, (_, k) => ({ key: keyFromQuery(intKind, 10 + k), offsets: [7_000_000 + k] })),
+    ];
+    const bytes = buildSidecar([{ column: 'v', type: 'btree', kind: intKind, entries, leafEntries: 16, fanout: 4 }]);
+    const columns = [column('v', ColumnType.Int)];
+    const open = () => {
+        const client = new Recording(bytes);
+        return SidecarReader.open(client, columns).then((r) => ({ r, client }));
+    };
+    const key2 = Array.from({ length: 3000 }, (_, i) => i * 1000 + 2);
+
+    it('returns at most limit + 1 offsets, the first ones, and reads only that much of a long list', async () => {
+        const { r } = await open();
+        const all = await r.lookup('v', 2, Number.POSITIVE_INFINITY);
+        expect(all).toEqual(key2);
+        r.resetStats();
+        const cut = await r.lookup('v', 2, 100);
+        expect(cut).toEqual(key2.slice(0, 101));
+        // The list is about 6 KB (3000 offsets in 2 bytes); 101 of them take at most 101 * 8 bytes.
+        const cutBytes = r.stats.bytes;
+        r.resetStats();
+        await r.lookup('v', 2, Number.POSITIVE_INFINITY);
+        expect(cutBytes).toBeLessThan(r.stats.bytes);
+        expect(await r.lookup('v', 2)).toEqual(key2.slice(0, 101));
+        // The boundary: a list of exactly the limit is complete, one more is visibly longer.
+        expect(await r.lookup('v', 2, 3000)).toEqual(key2);
+        expect(await r.lookup('v', 2, 2999)).toEqual(key2);
+        expect(await r.lookup('v', 2, 2998)).toEqual(key2.slice(0, 2999));
+        expect(await r.lookup('v', 10 + 5, 1)).toEqual([7_000_005]);
+    });
+
+    it('stops reading a range once it has limit + 1 offsets, taking the smallest keys', async () => {
+        const { r } = await open();
+        const full = await r.range('v', { gte: 0 }, Number.POSITIVE_INFINITY);
+        expect(full.length).toBe(5 * 3000 + 400);
+        r.resetStats();
+        const cut = await r.range('v', { gte: 0 }, 100);
+        // Key 0 alone has 3000 offsets, so the first 101 of key 0 are the answer.
+        expect(cut).toEqual(Array.from({ length: 101 }, (_, i) => i * 1000));
+        const cutBytes = r.stats.bytes;
+        r.resetStats();
+        await r.range('v', { gte: 0 }, Number.POSITIVE_INFINITY);
+        expect(cutBytes).toBeLessThan(r.stats.bytes / 4);
+
+        // Among 400 single feature keys the 101 smallest keys come back.
+        const singles = await r.range('v', { gte: 10 }, 100);
+        expect(singles).toEqual(Array.from({ length: 101 }, (_, i) => 7_000_000 + i));
+        // Exactly the limit is complete.
+        expect(await r.range('v', { gte: 10 }, 400)).toEqual(Array.from({ length: 400 }, (_, i) => 7_000_000 + i));
+        expect(await r.range('v', { gte: 10 }, 399)).toHaveLength(400);
+        expect(await r.range('v', { gte: 10, lt: 15 }, 100)).toEqual(
+            Array.from({ length: 5 }, (_, i) => 7_000_000 + i),
+        );
+    });
+
+    it('reads enough bytes of a list whose offsets need long varints', async () => {
+        // Offsets 2^48 apart take 7 bytes each; a prefix sized for fewer bytes per offset would cut one.
+        // The last offsets are near 2^53 - 1, the largest a reader accepts: 8 bytes each.
+        const wide = [
+            ...Array.from({ length: 30 }, (_, i) => (i + 1) * 2 ** 48),
+            2 ** 53 - 3,
+            2 ** 53 - 2,
+            2 ** 53 - 1,
+        ];
+        const sc = buildSidecar([
+            { column: 'v', type: 'btree', kind: intKind, entries: [{ key: keyFromQuery(intKind, 1), offsets: wide }] },
+        ]);
+        const r = await SidecarReader.open(new Recording(sc), columns);
+        for (const limit of [1, 2, 3, 4, 5, 8, 20, 29, 30, 31, 32, 33]) {
+            expect(await r.lookup('v', 1, limit), `limit ${limit}`).toEqual(wide.slice(0, limit + 1));
+            expect(await r.range('v', {}, limit), `range limit ${limit}`).toEqual(wide.slice(0, limit + 1));
+        }
+    });
+
+    it('reads enough bytes for the widest offsets: 8 bytes for the first, 8 for the next difference', async () => {
+        // 2^52 and the difference up to 2^53 - 2 each take 8 bytes, so two offsets need 16 of the
+        // 16 bytes allowed. A bound of 7 bytes per offset fails here.
+        const tight = [2 ** 52, 2 ** 53 - 2, 2 ** 53 - 1];
+        const sc = buildSidecar([
+            { column: 'v', type: 'btree', kind: intKind, entries: [{ key: keyFromQuery(intKind, 1), offsets: tight }] },
+        ]);
+        const r = await SidecarReader.open(new Recording(sc), columns);
+        // limit 1 asks for two offsets, the widest pair; limit 2 asks for all three.
+        expect(await r.lookup('v', 1, 1)).toEqual(tight.slice(0, 2));
+        expect(await r.lookup('v', 1, 2)).toEqual(tight);
+        expect(await r.range('v', {}, 1)).toEqual(tight.slice(0, 2));
+    });
+
+    it('reads few pages for a small limit on a big range', async () => {
+        const { r } = await open();
+        r.resetStats();
+        await r.range('v', { gte: 10 }, 20);
+        const small = r.stats.requests;
+        r.resetStats();
+        await r.range('v', { gte: 10 }, Number.POSITIVE_INFINITY);
+        expect(small).toBeLessThanOrEqual(r.stats.requests);
+        expect(small).toBeLessThanOrEqual(6);
+    });
+
+    it('applies to substring candidates and reads a prefix of the only list of a 3 character pattern', async () => {
+        const strKind = keyKindForColumn(ColumnType.String) as NonNullable<ReturnType<typeof keyKindForColumn>>;
+        const enc = new TextEncoder();
+        const offsets = Array.from({ length: 2000 }, (_, i) => i * 300);
+        const trigram = buildSidecar([
+            {
+                column: 'name',
+                type: 'trigram',
+                kind: strKind,
+                entries: [{ key: enc.encode('abc'), offsets }],
+            },
+        ]);
+        const r = await SidecarReader.open(trigram, [column('name', ColumnType.String)]);
+        expect(await r.substring('name', 'abc', Number.POSITIVE_INFINITY)).toEqual(offsets);
+        expect(await r.substring('name', 'ABC')).toEqual(offsets.slice(0, 101));
+        expect(await r.substring('name', 'abc', 2000)).toEqual(offsets);
+        expect(await r.substring('name', 'abc', 1999)).toEqual(offsets);
+        expect(await r.substring('name', 'abc', 1998)).toEqual(offsets.slice(0, 1999));
+    });
+
+    it('rejects a limit that is not a positive integer or Infinity', async () => {
+        const { r } = await open();
+        for (const limit of [0, -1, 2.5, Number.NaN]) {
+            await expect(r.lookup('v', 1, limit), String(limit)).rejects.toThrow(/limit must be/);
+            await expect(r.range('v', {}, limit), String(limit)).rejects.toThrow(/limit must be/);
+        }
     });
 });
 

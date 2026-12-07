@@ -10,7 +10,7 @@ import { fromFeature } from '../geojson/feature.js';
 import { deserialize } from '../geojson.js';
 import { caseFold } from './codec.js';
 import { scanFeatures } from './test-utils.js';
-import { normalizeWhere } from './where.js';
+import { normalizeWhere, type Where } from './where.js';
 
 const bytes = (name: string) => new Uint8Array(readFileSync(`test/data/${name}`));
 const collect = async (it: AsyncGenerator<IGeoJsonFeature>) => {
@@ -208,7 +208,9 @@ describe('where', () => {
             const sidecar = bytes('UScounties.fgb.fgx');
             const data = bytes('UScounties.fgb');
             for (const state of ['TX', 'ME', 'AK', 'ZZ']) {
-                const got = await collect(deserialize(data, { where: { STATE: { eq: state } }, sidecar }));
+                const got = await collect(
+                    deserialize(data, { where: { STATE: { eq: state } }, sidecar, limit: Number.POSITIVE_INFINITY }),
+                );
                 const want = us.features.filter((f) => f.properties.STATE === state);
                 expect(got.map((f) => f.id).sort((a, b) => Number(a) - Number(b))).toEqual(want.map((f) => f.offset));
             }
@@ -349,6 +351,178 @@ describe('cancellation', () => {
         expect((await it.next()).done).toBe(false);
         controller.abort();
         await expect(it.next()).rejects.toBe(controller.signal.reason);
+    });
+});
+
+describe('limit', () => {
+    const sidecar = bytes('UScounties.fgb.fgx');
+    const data = bytes('UScounties.fgb');
+    const tx = us.features.filter((f) => f.properties.STATE === 'TX').map((f) => f.offset);
+    const run = async (options: Partial<DeserializeOptions>) => {
+        let truncated: boolean | undefined;
+        let calls = 0;
+        const got = await collect(
+            deserialize(data, {
+                sidecar,
+                ...options,
+                truncatedFn: (t) => {
+                    truncated = t;
+                    calls++;
+                },
+            } as DeserializeOptions),
+        );
+        return { got, truncated, calls, ids: got.map((f) => f.id as number) };
+    };
+
+    it('stops at 100 features by default and says so', async () => {
+        expect(tx.length).toBeGreaterThan(200);
+        const r = await run({ where: { STATE: { eq: 'TX' } } });
+        expect(r.ids).toEqual(tx.slice(0, 100));
+        expect(r.truncated).toBe(true);
+        expect(r.calls).toBe(1);
+    });
+
+    it('is exact at the boundary: a result of exactly `limit` is not truncated', async () => {
+        const n = tx.length;
+        for (const [limit, count, truncated] of [
+            [n, n, false],
+            [n + 1, n, false],
+            [n - 1, n - 1, true],
+            [1, 1, true],
+            [Number.POSITIVE_INFINITY, n, false],
+        ] as const) {
+            const r = await run({ where: { STATE: { eq: 'TX' } }, limit });
+            expect(r.ids, `limit ${limit}`).toEqual(tx.slice(0, count));
+            expect(r.truncated, `limit ${limit}`).toBe(truncated);
+        }
+        const none = await run({ where: { STATE: { eq: 'ZZ' } } });
+        expect([none.ids, none.truncated]).toEqual([[], false]);
+    });
+
+    it('returns the first matches in file order for every kind of condition', async () => {
+        const scan = (test: (p: Record<string, unknown>) => boolean) =>
+            us.features.filter((f) => test(f.properties)).map((f) => f.offset);
+        const cases: [string, Where, number[]][] = [
+            [
+                'short substring with a state',
+                { STATE: { eq: 'TX' }, NAME: { contains: 'an' } },
+                scan((p) => p.STATE === 'TX' && caseFold(String(p.NAME)).includes('an')),
+            ],
+            ['substring', { NAME: { contains: 'wash' } }, scan((p) => caseFold(String(p.NAME)).includes('wash'))],
+            [
+                '3 character substring',
+                { NAME: { contains: 'WAS' } },
+                scan((p) => caseFold(String(p.NAME)).includes('was')),
+            ],
+            [
+                'case sensitive substring',
+                { NAME: { contains: 'Was', caseSensitive: true } },
+                scan((p) => String(p.NAME).includes('Was')),
+            ],
+            [
+                'two conditions',
+                { STATE: { eq: 'OH' }, FIPS: { gte: '39050' } },
+                scan((p) => p.STATE === 'OH' && String(p.FIPS) >= '39050'),
+            ],
+        ];
+        // A lone range reads the index only up to the smallest values: a cut result holds `limit` of
+        // the `limit + 1` matches with the smallest values, in file order. FIPS is unique, so its
+        // order is total.
+        const fips = (f: { properties: Record<string, unknown> }) => String(f.properties.FIPS);
+        const inRange = us.features.filter((f) => fips(f) >= '30' && fips(f) < '50');
+        expect(inRange.length).toBeGreaterThan(500);
+        const byValue = [...inRange].sort((a, b) => (fips(a) < fips(b) ? -1 : 1)).map((f) => f.offset);
+        for (const limit of [1, 7, 100, inRange.length - 1, inRange.length, inRange.length + 1]) {
+            const r = await run({ where: { FIPS: { gte: '30', lt: '50' } }, limit });
+            const label = `range limit ${limit}`;
+            expect(r.ids.length, label).toBe(Math.min(limit, inRange.length));
+            expect(r.ids, label).toEqual([...r.ids].sort((a, b) => a - b));
+            expect(r.truncated, label).toBe(inRange.length > limit);
+            const pool = new Set(byValue.slice(0, limit + 1));
+            expect(
+                r.ids.every((o) => pool.has(o)),
+                label,
+            ).toBe(true);
+        }
+        for (const [label, where, all] of cases) {
+            expect(all.length, label).toBeGreaterThan(5);
+            for (const limit of [1, 5, all.length - 1, all.length, all.length + 1]) {
+                const r = await run({ where, limit });
+                expect(r.ids, `${label} limit ${limit}`).toEqual(all.slice(0, limit));
+                expect(r.truncated, `${label} limit ${limit}`).toBe(all.length > limit);
+            }
+        }
+    });
+
+    it('applies the limit after the spatial filter', async () => {
+        const rect = { minX: -106.88, minY: 36.75, maxX: -101.11, maxY: 41.24 };
+        const inside = new Set((await collect(deserialize(data, { rect }))).map((f) => String(f.properties?.FIPS)));
+        expect(inside.size).toBe(86);
+        // STATE is not given: a short substring that only the rectangle narrows.
+        const r = await run({ where: { NAME: { contains: 'an' } }, rect, limit: 10 });
+        expect(r.ids.length).toBe(10);
+        expect(r.got.every((f) => String(f.properties?.NAME).toLowerCase().includes('an'))).toBe(true);
+        expect(r.truncated).toBe(true);
+        const every = await run({ where: { NAME: { contains: 'an' } }, rect, limit: 1000 });
+        expect(r.ids).toEqual(every.ids.slice(0, 10));
+        expect(every.truncated).toBe(false);
+        expect(every.got.every((f) => inside.has(String(f.properties?.FIPS)))).toBe(true);
+        expect(r.got.every((f) => inside.has(String(f.properties?.FIPS)))).toBe(true);
+    });
+
+    it('does not call truncatedFn when the consumer stops early or the query fails', async () => {
+        const seen: boolean[] = [];
+        const it = deserialize(data, { where: { STATE: { eq: 'TX' } }, sidecar, truncatedFn: (t) => seen.push(t) });
+        await it.next();
+        await it.return(undefined);
+        expect(seen).toEqual([]);
+        await expect(
+            collect(deserialize(data, { where: { NOPE: { eq: 1 } }, sidecar, truncatedFn: (t) => seen.push(t) })),
+        ).rejects.toThrow();
+        expect(seen).toEqual([]);
+    });
+
+    it('rejects a limit that is not a positive integer or Infinity', async () => {
+        for (const limit of [0, -1, 1.5, Number.NaN, '5' as unknown as number]) {
+            await expect(run({ where: { STATE: { eq: 'TX' } }, limit }), String(limit)).rejects.toThrow(
+                /positive integer/,
+            );
+        }
+        expect(() => genericDeserialize(data, { limit: 5, fromFeature })).toThrow(/only apply together with "where"/);
+        expect(() => genericDeserialize(data, { truncatedFn: () => {}, fromFeature })).toThrow(/only apply/);
+    });
+
+    it('reads fewer features over HTTP when the limit is small', async () => {
+        const serve = sirv('.', { dev: true, single: false });
+        const requests: string[] = [];
+        const server = createServer((req, res) => {
+            requests.push(`${req.url} ${req.headers.range}`);
+            serve(req, res);
+        });
+        await new Promise<void>((r) => server.listen(0, r));
+        const url = `http://localhost:${(server.address() as AddressInfo).port}/test/data/UScounties.fgb`;
+        const dataBytes = async (options: Partial<DeserializeOptions>) => {
+            requests.length = 0;
+            const got = await collect(
+                deserialize(url, { where: { NAME: { contains: 'son' } }, ...options } as DeserializeOptions),
+            );
+            const total = requests
+                .filter((r) => !r.includes('.fgx'))
+                .map((r) => r.split('bytes=')[1].split('-').map(Number))
+                .reduce((a, [s, e]) => a + (e - s + 1), 0);
+            return { total, n: got.length };
+        };
+        const sons = us.features.filter((f) => String(f.properties.NAME).toLowerCase().includes('son')).length;
+        expect(sons).toBeGreaterThan(150);
+        const small = await dataBytes({ limit: 5 });
+        const dflt = await dataBytes({});
+        const all = await dataBytes({ limit: Number.POSITIVE_INFINITY });
+        await new Promise<void>((r) => server.close(() => r()));
+        expect(small.n).toBe(5);
+        expect(dflt.n).toBe(100);
+        expect(all.n).toBeGreaterThan(100);
+        expect(small.total).toBeLessThan(dflt.total);
+        expect(dflt.total).toBeLessThan(all.total);
     });
 });
 

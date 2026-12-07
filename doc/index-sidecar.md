@@ -156,6 +156,18 @@ A reader that keeps the internal pages in memory skips step 1 for later lookups.
   budget. Walking down saves bytes and costs one more round trip per level on a
   cold lookup; a reader that expects few lookups on a slow link may prefer it
   even for small trees.
+- **Limiting results.** The number of matches is not bounded by the format: a key that occurs in
+  most features has a posting list that lists most of the file, and a short substring selects
+  most of the file, so that reading the matching features costs as much as a scan. A reader
+  SHOULD stop at a limit by default, 100 in the readers of this repository, and let the caller
+  raise it or remove it. Offsets are in ascending order and each posting list is a sequence of
+  varints, so the first `n` offsets of a list are in its first `n * 10` bytes at most, and a
+  reader needs to read no more than that. To tell the caller that the result was cut, a reader
+  can look for one more than the limit. A range query reads leaf pages in key order and can stop
+  once it has enough offsets, so a cut result holds the offsets of the smallest keys. Candidates
+  of a substring query may contain false positives, so a limit applies to the features that
+  were checked and found to match, not to the candidates, unless the pattern is exactly 3 code
+  points long and has a single trigram.
 - **Parallel requests.** Requests that do not depend on each other MAY be issued
   together. A multi-key query, such as the trigram lookups of a substring query,
   can descend all keys level by level with one batch of requests per level, and

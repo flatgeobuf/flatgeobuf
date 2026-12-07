@@ -141,6 +141,7 @@ fn btree_lookup_and_range_with_and_without_spatial_index() {
             &[IndexSpec::unique_btree("id"), IndexSpec::btree("grp")],
         );
         let mut r = open(&sc, &data);
+        r.set_limit(usize::MAX);
         let all = scan(&data);
         assert_eq!(all.len(), 2500);
         for want in [-100, -97, 4, 1000, 7397, 7400] {
@@ -200,6 +201,7 @@ fn float_and_datetime_indexes() {
     let data = build(&rs, true);
     let sc = sidecar(&data, &[IndexSpec::btree("score"), IndexSpec::btree("ts")]);
     let mut r = open(&sc, &data);
+    r.set_limit(usize::MAX);
     let exp = rs.iter().filter(|x| x.score == 0.0).count();
     assert!(exp > 0);
     assert_eq!(r.lookup("score", KeyValue::Float(0.0)).unwrap().len(), exp);
@@ -222,6 +224,7 @@ fn trigram_candidates_are_a_superset_and_exact_after_check() {
     let data = build(&rs, true);
     let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
     let mut r = open(&sc, &data);
+    r.set_limit(usize::MAX);
     let all = scan(&data);
     let folded = |s: &str| super::codec::case_fold(s);
     let pats = [
@@ -268,6 +271,7 @@ fn empty_index() {
         &[IndexSpec::unique_btree("id"), IndexSpec::trigram("name")],
     );
     let mut r = open(&sc, &data);
+    r.set_limit(usize::MAX);
     assert!(r.lookup("id", KeyValue::Int(1)).unwrap().is_empty());
     assert!(
         r.range("id", Bound::Unbounded, Bound::Unbounded)
@@ -285,6 +289,7 @@ fn single_feature_is_a_root_leaf() {
     let data = build(&rows(1), false);
     let sc = sidecar(&data, &[IndexSpec::unique_btree("id")]);
     let mut r = open(&sc, &data);
+    r.set_limit(usize::MAX);
     assert_eq!(r.lookup("id", KeyValue::Int(-100)).unwrap(), vec![0]);
     assert!(r.lookup("id", KeyValue::Int(-99)).unwrap().is_empty());
 }
@@ -306,6 +311,7 @@ fn deep_tree_with_long_keys() {
     let height = dir.indexes().get(0).height();
     assert!(height >= 3, "height {height}");
     let mut r = open(&sc, &data);
+    r.set_limit(usize::MAX);
     r.reset_stats();
     let k = format!("{:0>150}", 39_595);
     assert_eq!(r.lookup("name", KeyValue::Str(&k)).unwrap().len(), 1);
@@ -350,6 +356,7 @@ fn large_internal_pages_are_read_along_the_path() {
     assert!(idx.upper_length() > 64 * 1024, "{}", idx.upper_length());
 
     let mut r = open(&sc, &data);
+    r.set_limit(usize::MAX);
     r.reset_stats();
     let k = key(39_595);
     assert_eq!(r.lookup("name", KeyValue::Str(&k)).unwrap().len(), 1);
@@ -390,6 +397,157 @@ fn large_internal_pages_are_read_along_the_path() {
 }
 
 #[test]
+fn the_limit_cuts_lookups_ranges_and_substrings() {
+    // 20 groups of 2000 features: every group is a long posting list, far longer than the 4 KiB
+    // that open reads, so lists are read with their own requests.
+    let rs: Vec<Row> = (0..40_000)
+        .map(|i| Row {
+            id: i,
+            grp: i % 20,
+            name: format!("item {:05}", i),
+            score: 0.0,
+            ts: "2000-01-01T00:00:00Z".into(),
+        })
+        .collect();
+    let data = build(&rs, true);
+    let sc = sidecar(
+        &data,
+        &[
+            IndexSpec::btree("grp"),
+            IndexSpec::unique_btree("id"),
+            IndexSpec::trigram("name"),
+        ],
+    );
+    let all = scan(&data);
+    let group = |g: i32| -> Vec<u64> { all.iter().filter(|x| x.3 == g).map(|x| x.0).collect() };
+
+    let mut r = open(&sc, &data);
+    assert_eq!(r.limit(), DEFAULT_LIMIT);
+    assert_eq!(DEFAULT_LIMIT, 100);
+
+    // A lookup returns the first limit + 1 offsets of a longer list, and reads only that part.
+    let full = {
+        r.set_limit(usize::MAX);
+        r.reset_stats();
+        let v = r.lookup("grp", KeyValue::Int(3)).unwrap();
+        assert_eq!(v, group(3));
+        assert_eq!(v.len(), 2000);
+        v
+    };
+    let full_bytes = r.stats().bytes;
+    r.set_limit(100);
+    r.reset_stats();
+    assert_eq!(r.lookup("grp", KeyValue::Int(3)).unwrap(), full[..101]);
+    assert!(r.stats().bytes < full_bytes, "{:?}", r.stats());
+    // The boundary: exactly the limit is complete, one more is visibly longer.
+    r.set_limit(2000);
+    assert_eq!(r.lookup("grp", KeyValue::Int(3)).unwrap(), full);
+    r.set_limit(1999);
+    assert_eq!(r.lookup("grp", KeyValue::Int(3)).unwrap(), full);
+    r.set_limit(1998);
+    assert_eq!(r.lookup("grp", KeyValue::Int(3)).unwrap(), full[..1999]);
+    r.set_limit(1);
+    assert_eq!(r.lookup("grp", KeyValue::Int(3)).unwrap(), full[..2]);
+    r.set_limit(0);
+    assert_eq!(r.limit(), 1, "a limit of 0 is raised to 1");
+
+    // A range stops once it has limit + 1 offsets, taking the smallest keys, and reads less.
+    r.set_limit(usize::MAX);
+    r.reset_stats();
+    let everything = r.range("grp", Bound::Unbounded, Bound::Unbounded).unwrap();
+    assert_eq!(everything.len(), 40_000);
+    let full_range = r.stats();
+    r.set_limit(100);
+    r.reset_stats();
+    let cut = r.range("grp", Bound::Unbounded, Bound::Unbounded).unwrap();
+    assert_eq!(cut, group(0)[..101]);
+    assert!(r.stats().bytes < full_range.bytes / 4);
+    // Many single feature keys: the features of the 101 smallest ids, with offsets in ascending
+    // order (the file is in spatial order, so that is not id order). The leaf pages beyond the
+    // first few are not read.
+    r.set_limit(usize::MAX);
+    r.reset_stats();
+    let all_ids = r.range("id", Bound::Unbounded, Bound::Unbounded).unwrap();
+    assert_eq!(all_ids.len(), 40_000);
+    let all_ids_stats = r.stats();
+    r.set_limit(100);
+    r.reset_stats();
+    let by_id = r
+        .range("id", Bound::Included(KeyValue::Int(10)), Bound::Unbounded)
+        .unwrap();
+    assert!(
+        r.stats().bytes < all_ids_stats.bytes / 10,
+        "{:?} vs {all_ids_stats:?}",
+        r.stats()
+    );
+    let mut ids: Vec<&(u64, i32, String, i32)> = all.iter().filter(|x| x.1 >= 10).collect();
+    ids.sort_by_key(|x| x.1);
+    let mut expect: Vec<u64> = ids.iter().take(101).map(|x| x.0).collect();
+    expect.sort_unstable();
+    assert_eq!(by_id, expect);
+    r.set_limit(39_990);
+    let rest = r
+        .range("id", Bound::Included(KeyValue::Int(10)), Bound::Unbounded)
+        .unwrap();
+    assert_eq!(rest.len(), 39_990, "exactly the limit is complete");
+    r.set_limit(39_989);
+    let rest = r
+        .range("id", Bound::Included(KeyValue::Int(10)), Bound::Unbounded)
+        .unwrap();
+    assert_eq!(rest.len(), 39_990, "one more than the limit is visible");
+
+    // Substring: a pattern of 3 code points reads the start of its one list.
+    r.set_limit(100);
+    r.reset_stats();
+    let cand = r.substring("name", "tem").unwrap().unwrap();
+    assert_eq!(cand.len(), 101);
+    assert!(cand.windows(2).all(|w| w[0] < w[1]));
+    let cut_bytes = r.stats().bytes;
+    r.set_limit(usize::MAX);
+    r.reset_stats();
+    assert_eq!(r.substring("name", "tem").unwrap().unwrap().len(), 40_000);
+    assert!(
+        cut_bytes < r.stats().bytes / 4,
+        "{cut_bytes} {:?}",
+        r.stats()
+    );
+    // A longer pattern has candidates cut at limit + 1 too.
+    r.set_limit(10);
+    assert_eq!(r.substring("name", "item 0").unwrap().unwrap().len(), 11);
+    assert_eq!(r.substring("name", "item 00042").unwrap().unwrap().len(), 1);
+}
+
+#[test]
+fn a_prefix_of_a_list_of_wide_offsets_is_long_enough() {
+    use super::tree::{MAX_OFFSET_VARINT, decode_list_prefix, encode_list};
+    // Offsets near the top of the u64 range take the longest varints, so a read sized for fewer
+    // bytes per offset would cut one of them.
+    let wide: Vec<u64> = (0..40u64)
+        .map(|i| (u64::MAX / 2) + i * (1 << 40))
+        .chain([u64::MAX - 2, u64::MAX - 1, u64::MAX])
+        .collect();
+    let bytes = encode_list(&wide);
+    for n in [1u64, 2, 5, 41, 42, 43] {
+        // The bytes a reader reads for `n` offsets.
+        let read = (bytes.len() as u64).min(n * MAX_OFFSET_VARINT) as usize;
+        let got = decode_list_prefix(&bytes[..read], wide.len() as u64, n).unwrap();
+        assert_eq!(got, wide[..n as usize], "n {n}");
+    }
+    // The tightest case: the first offset takes 10 bytes and the second delta 9, so the two
+    // offsets need 19 of the 20 bytes the bound allows. A bound of 9 bytes per offset fails here.
+    let tight = vec![1u64 << 63, u64::MAX - 1, u64::MAX];
+    let bytes = encode_list(&tight);
+    assert_eq!(bytes.len(), 10 + 9 + 1);
+    let read = (bytes.len() as u64).min(2 * MAX_OFFSET_VARINT) as usize;
+    assert_eq!(
+        decode_list_prefix(&bytes[..read], 3, 2).unwrap(),
+        tight[..2]
+    );
+    // Fewer bytes than one offset needs is an error, not a wrong answer.
+    assert!(decode_list_prefix(&bytes[..3], wide.len() as u64, 2).is_err());
+}
+
+#[test]
 fn rejects_bad_magic_and_truncated_sidecar() {
     let a = build(&rows(50), true);
     let sc = sidecar(&a, &[IndexSpec::btree("id")]);
@@ -418,6 +576,7 @@ fn query_errors() {
     let data = build(&rows(30), true);
     let sc = sidecar(&data, &[IndexSpec::btree("id")]);
     let mut r = open(&sc, &data);
+    r.set_limit(usize::MAX);
     assert!(r.has_btree("id"));
     assert!(!r.has_trigram("id"));
     assert!(r.lookup("grp", KeyValue::Int(1)).is_err());
@@ -526,6 +685,7 @@ fn short_reads_are_rejected() {
     let data = build(&rows(2000), true);
     let sc = sidecar(&data, &[IndexSpec::btree("grp")]);
     if let Ok(mut r) = open_with(Short(sc), &data) {
+        r.set_limit(usize::MAX);
         assert!(r.range("grp", Bound::Unbounded, Bound::Unbounded).is_err());
     }
 }
@@ -536,6 +696,7 @@ fn substring_edge_cases_and_candidates() {
     let data = build(&rs, true);
     let sc = sidecar(&data, &[IndexSpec::trigram("name")]);
     let mut r = open(&sc, &data);
+    r.set_limit(usize::MAX);
     // Too short for a trigram index, with or without case folding changing the length.
     assert_eq!(r.substring("name", "ab").unwrap(), None);
     assert_eq!(r.substring("name", "").unwrap(), None);

@@ -59,9 +59,25 @@ const features = geojson.deserialize('https://example.com/parcels.fgb', {
     },
     // Optional: also filter spatially. Needs a spatial index in the data file.
     rect: { minX: -106.88, minY: 36.75, maxX: -101.11, maxY: 41.24 },
+    // Optional: at most this many features, 100 by default. Called with true if there were more.
+    limit: 100,
+    truncatedFn: (truncated) => truncated && console.log('more features match'),
 });
 for await (const feature of features) console.log(feature.properties);
 ```
+
+- **A query returns at most 100 features by default.** A broad condition, such as a very common
+  value or a short substring, matches a large part of the file, and reading it costs about as
+  much as downloading the file. Pass `limit` for another number, or `limit: Infinity` for all
+  matches. `truncatedFn` is called once the result is complete, with `true` if more than `limit`
+  features matched. It is not called if you stop reading early. `limit` without `where` is an error.
+- The features returned are the first `limit` matches in file order, and they are returned in file
+  order. The one exception is a single range condition (`gt`, `gte`, `lt`, `lte`): the index is then
+  read only as far as the smallest values, so the result holds features with the smallest values,
+  not the first in file order.
+- Only the matches within the limit are read from the data file. With several conditions, or a
+  substring pattern longer than 3 characters, the index lists are still read in full, because
+  cutting them before they are combined would lose matches.
 
 - A column in `where` takes `eq`, or `contains`, or bounds (`gt` or `gte`, and `lt` or `lte`).
   All conditions must hold. A condition that is not understood throws, it is never ignored.
@@ -90,6 +106,10 @@ const offsets = await sidecar.lookup('PARCEL_ID', 2345);
 const inRange = await sidecar.range('AREA', { gte: 1000, lt: 5000 });
 const candidates = await sidecar.substring('NAME', 'wash'); // undefined if too short
 ```
+
+These return at most `limit + 1` offsets, 101 by default, so that a longer result tells you it
+was cut short, and they read only that much of the index. The third argument is the limit, and
+`Infinity` returns everything: `sidecar.range('AREA', { gte: 1000 }, Infinity)`.
 
 Build a sidecar with the Rust example `index_sidecar_write`:
 

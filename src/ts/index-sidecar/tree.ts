@@ -86,6 +86,29 @@ export function decodeList(buf: Uint8Array, count: number): number[] {
     return out;
 }
 
+/** The most bytes a varint of an offset below 2^53 can take. */
+export const MAX_OFFSET_VARINT = 8;
+
+/**
+ * The first `n` feature offsets of a posting list of `count` offsets, from a buffer that holds at
+ * least the bytes of those `n`: see {@link MAX_OFFSET_VARINT}. The rest of the list is not
+ * checked. If `n` covers the whole list this is {@link decodeList} and checks all of it.
+ */
+export function decodeListPrefix(buf: Uint8Array, count: number, n: number): number[] {
+    if (n >= count) return decodeList(buf, count);
+    const out: number[] = new Array(n);
+    const pos = { p: 0 };
+    let prev = 0;
+    for (let i = 0; i < n; i++) {
+        const v = readVarint(buf, pos);
+        if (i > 0 && v === 0) fail('posting list is not strictly ascending');
+        prev = i === 0 ? v : prev + v;
+        if (prev > Number.MAX_SAFE_INTEGER) fail('posting list overflow');
+        out[i] = prev;
+    }
+    return out;
+}
+
 /** Index of the last entry whose key is at most `key`, or -1 if every key is above it. */
 export function lastLe(entries: { key: Uint8Array }[], kind: KeyKind, key: Uint8Array): number {
     let lo = 0;
