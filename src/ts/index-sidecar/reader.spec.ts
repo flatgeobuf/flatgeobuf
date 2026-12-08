@@ -524,6 +524,28 @@ describe('limit', () => {
         expect(await r.range('v', {}, 1)).toEqual(tight.slice(0, 2));
     });
 
+    it('reads enough bytes for the prefixes that where() takes from the start of a list', async () => {
+        // Offsets near 2^53 take 8 bytes each. A cursor that reads one offset's bytes too few cuts one.
+        const wide = [
+            ...Array.from({ length: 30 }, (_, i) => (i + 1) * 2 ** 48),
+            2 ** 53 - 3,
+            2 ** 53 - 2,
+            2 ** 53 - 1,
+        ];
+        const sc = buildSidecar([
+            { column: 'v', type: 'btree', kind: intKind, entries: [{ key: keyFromQuery(intKind, 1), offsets: wide }] },
+        ]);
+        const r = await SidecarReader.open(new Recording(sc), columns);
+        const cursor = await r.eqCursor('v', 1);
+        expect(cursor.count).toBe(wide.length);
+        for (const n of [1, 2, 3, 5, 31, 32, 33, 34, 100]) {
+            expect(await cursor.take(n), `n ${n}`).toEqual(wide.slice(0, n));
+        }
+        const none = await r.eqCursor('v', 2);
+        expect(none.count).toBe(0);
+        expect(await none.take(5)).toEqual([]);
+    });
+
     it('reads few pages for a small limit on a big range', async () => {
         const { r } = await open();
         r.resetStats();
@@ -590,6 +612,25 @@ describe('compatibility', () => {
         const r = await SidecarReader.open(bytes, cols);
         expect(r.indexes).toEqual([{ column: 'name', type: 'btree', unique: false }]);
         expect(await r.lookup('name', 'a')).toEqual([5]);
+    });
+
+    it('skips an index of several columns, as a reader of version 1 must, and uses the others', async () => {
+        // The same key bytes as a one column index, so a reader that looked only at the first column
+        // would answer from it. The composite one is the only index on its first column.
+        const composite = one({ column: 'name', extraColumns: ['n'], entries: [{ key: enc('zzz'), offsets: [99] }] });
+        const r = await SidecarReader.open(buildSidecar([composite]), cols);
+        expect(r.indexes).toEqual([]);
+        await expect(r.lookup('name', 'zzz')).rejects.toThrow(/no B-tree index on column "name"/);
+        // Next to a normal index on the same column the normal one is used.
+        const both = await SidecarReader.open(buildSidecar([composite, one()]), cols);
+        expect(both.indexes).toEqual([{ column: 'name', type: 'btree', unique: false }]);
+        expect(await both.lookup('name', 'a')).toEqual([5]);
+        expect(await both.lookup('name', 'zzz')).toEqual([]);
+        // An index with no columns is skipped too.
+        const bytes = buildSidecar([one({ noColumns: true }), composite, one()]);
+        expect((await SidecarReader.open(bytes, cols)).indexes).toEqual([
+            { column: 'name', type: 'btree', unique: false },
+        ]);
     });
 
     it('ignores the patch level and rejects another major version', async () => {

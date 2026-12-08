@@ -560,6 +560,195 @@ fn rejects_bad_magic_and_truncated_sidecar() {
     assert!(open_with(Cursor::new(sc), &b).is_ok());
 }
 
+/// A copy of `sc` whose directory is rebuilt from `entries`: each is the list of column names of
+/// an index entry, and which index of `sc` it copies the blob description from.
+fn with_directory(sc: &[u8], entries: &[(&[&str], usize)]) -> Vec<u8> {
+    use super::index_generated::{
+        Directory, DirectoryArgs, Index, IndexArgs, finish_size_prefixed_directory_buffer,
+        size_prefixed_root_as_directory,
+    };
+    let dsize = u32::from_le_bytes(sc[8..12].try_into().unwrap()) as usize;
+    let dir = size_prefixed_root_as_directory(&sc[8..12 + dsize]).unwrap();
+    let mut fbb = flatbuffers::FlatBufferBuilder::new();
+    let mut offsets = Vec::new();
+    for (names, from) in entries {
+        let src = dir.indexes().get(*from);
+        let strings: Vec<_> = names.iter().map(|n| fbb.create_string(n)).collect();
+        let columns = fbb.create_vector(&strings);
+        offsets.push(Index::create(
+            &mut fbb,
+            &IndexArgs {
+                type_: src.type_(),
+                columns: Some(columns),
+                normalization: src.normalization(),
+                unique: src.unique(),
+                offset: src.offset(),
+                length: src.length(),
+                root_offset: src.root_offset(),
+                root_length: src.root_length(),
+                height: src.height(),
+                upper_length: src.upper_length(),
+            },
+        ));
+    }
+    let indexes = fbb.create_vector(&offsets);
+    let dir = Directory::create(
+        &mut fbb,
+        &DirectoryArgs {
+            indexes: Some(indexes),
+        },
+    );
+    finish_size_prefixed_directory_buffer(&mut fbb, dir);
+    let mut out = MAGIC.to_vec();
+    out.extend_from_slice(fbb.finished_data());
+    out.extend_from_slice(&sc[12 + dsize..]);
+    out
+}
+
+#[test]
+fn an_index_of_several_columns_or_none_is_skipped() {
+    // A reader of version 1 must skip an index with a number of columns it does not support, and
+    // use the others. The unsupported entries describe the blob of the real index on `id` and
+    // name `id` first, so a reader that looked only at the first column would use them.
+    let data = build(&rows(300), true);
+    let sc = sidecar(&data, &[IndexSpec::unique_btree("id")]);
+    let mut plain = open(&sc, &data);
+    plain.set_limit(usize::MAX);
+    let want = plain.lookup("id", KeyValue::Int(-97)).unwrap();
+    assert_eq!(want.len(), 1);
+
+    // Unsupported entries before the real one.
+    let both = with_directory(
+        &sc,
+        &[
+            (&["id", "grp"], 0),
+            (&[], 0),
+            (&["grp", "id"], 0),
+            (&["id"], 0),
+        ],
+    );
+    let mut r = open(&both, &data);
+    r.set_limit(usize::MAX);
+    assert!(r.has_btree("id"));
+    assert!(
+        !r.has_btree("grp"),
+        "the second column of a composite index is not indexed"
+    );
+    assert_eq!(r.lookup("id", KeyValue::Int(-97)).unwrap(), want);
+
+    // With only unsupported entries there is no index on the column at all.
+    let only = with_directory(&sc, &[(&["id", "grp"], 0), (&[], 0)]);
+    let r = open(&only, &data);
+    assert!(!r.has_btree("id"));
+    assert!(!r.has_btree("grp"));
+}
+
+/// A sidecar with one B-tree index on `id` whose keys and posting lists are given, bypassing the
+/// writer so that offsets can be as large as a u64: the writer only produces real file offsets.
+fn sidecar_from_entries(entries: &[(i32, Vec<u64>)]) -> Vec<u8> {
+    use super::index_generated::{
+        Directory, DirectoryArgs, Index, IndexArgs, finish_size_prefixed_directory_buffer,
+    };
+    use super::tree::build_tree;
+    let pairs: Vec<(Vec<u8>, Vec<u64>)> = entries
+        .iter()
+        .map(|(k, o)| (k.to_le_bytes().to_vec(), o.clone()))
+        .collect();
+    let blob = build_tree(&pairs);
+    let mut fbb = flatbuffers::FlatBufferBuilder::new();
+    let name = fbb.create_string("id");
+    let columns = fbb.create_vector(&[name]);
+    let ix = Index::create(
+        &mut fbb,
+        &IndexArgs {
+            type_: super::index_generated::IndexType::BTree,
+            columns: Some(columns),
+            normalization: super::index_generated::Normalization::Exact,
+            unique: false,
+            offset: 0,
+            length: blob.bytes.len() as u64,
+            root_offset: blob.root_offset,
+            root_length: blob.root_length,
+            height: blob.height,
+            upper_length: blob.upper_length,
+        },
+    );
+    let indexes = fbb.create_vector(&[ix]);
+    let dir = Directory::create(
+        &mut fbb,
+        &DirectoryArgs {
+            indexes: Some(indexes),
+        },
+    );
+    finish_size_prefixed_directory_buffer(&mut fbb, dir);
+    let mut out = MAGIC.to_vec();
+    out.extend_from_slice(fbb.finished_data());
+    out.extend_from_slice(&blob.bytes);
+    out
+}
+
+#[test]
+fn a_prefix_of_a_list_is_read_with_enough_bytes_for_the_widest_offsets() {
+    // The first offset takes 10 bytes and each next difference up to 9, so a limit of 1 asks for
+    // two offsets, which need 19 of the 20 bytes the bound allows. A bound of 9 bytes per offset,
+    // or a read of one offset too few, cuts the second offset and fails here. The lists are far
+    // longer than the 4 KiB that open reads, so they are read with requests of their own.
+    let data = build(&rows(10), true);
+    let tight: Vec<u64> = vec![1 << 63, u64::MAX - 1, u64::MAX];
+    // 400 offsets: the first at 2^63, then differences of 2^49 (8 bytes each), up to 2^63 + 2^58.
+    let long: Vec<u64> = (0..400u64).map(|i| (1u64 << 63) + i * (1 << 49)).collect();
+    // Differences of 2^56 take 9 bytes: 128 of them fit between 2^63 and 2^64, and 100 are used.
+    let wide: Vec<u64> = (0..100u64).map(|i| (1u64 << 63) + i * (1 << 56)).collect();
+    let sc = sidecar_from_entries(&[(1, tight.clone()), (2, long.clone()), (3, wide.clone())]);
+    let mut r = open(&sc, &data);
+    for limit in [1usize, 2, 3, 5, 50, 99, 100, 101, 399, 400, 1000] {
+        r.set_limit(limit);
+        for (key, list) in [(1, &tight), (2, &long), (3, &wide)] {
+            let got = r.lookup("id", KeyValue::Int(key)).unwrap();
+            let want: Vec<u64> = list.iter().take(limit + 1).copied().collect();
+            assert_eq!(got, want, "key {key} limit {limit}");
+        }
+    }
+    // A range stops at the key that holds enough offsets, so with a limit it takes the first key
+    // alone (3 offsets) or, for a larger limit, the first and the second.
+    for limit in [1usize, 2] {
+        r.set_limit(limit);
+        let got = r
+            .range(
+                "id",
+                Bound::Included(KeyValue::Int(1)),
+                Bound::Included(KeyValue::Int(1)),
+            )
+            .unwrap();
+        let want: Vec<u64> = tight.iter().take(limit + 1).copied().collect();
+        assert_eq!(got, want, "range limit {limit}");
+    }
+    r.set_limit(1);
+    let got = r
+        .range(
+            "id",
+            Bound::Included(KeyValue::Int(2)),
+            Bound::Included(KeyValue::Int(3)),
+        )
+        .unwrap();
+    assert_eq!(got, long.iter().take(2).copied().collect::<Vec<_>>());
+
+    // The prefixes that `select` reads from the start of a list, with the same bound.
+    for (key, list) in [(1, &tight), (2, &long), (3, &wide)] {
+        let handle = r.eq_list("id", KeyValue::Int(key)).unwrap();
+        assert_eq!(handle.count, list.len() as u64);
+        for n in [1u64, 2, 3, 4, 10, 99, 100, 400, 1000] {
+            let got = r.take_lists(&[(&handle, n)]).unwrap().remove(0);
+            let want: Vec<u64> = list.iter().take(n as usize).copied().collect();
+            assert_eq!(got, want, "key {key} n {n}");
+        }
+    }
+    // A key that is not in the index has an empty list.
+    let none = r.eq_list("id", KeyValue::Int(99)).unwrap();
+    assert_eq!(none.count, 0);
+    assert!(r.take_lists(&[(&none, 5)]).unwrap()[0].is_empty());
+}
+
 #[test]
 fn writer_rejects_bad_input() {
     let data = build(&rows(20), true);

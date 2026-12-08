@@ -12,7 +12,7 @@ mod tree;
 mod writer;
 
 pub use codec::KeyValue;
-pub use query::{Condition, Op, select};
+pub use query::{Condition, Op, parse_conditions, select};
 pub use reader::{
     Bound, DEFAULT_LIMIT, FetchConfig, RangeFeatureFetcher, SidecarReader, Stats, intersect,
     read_header,

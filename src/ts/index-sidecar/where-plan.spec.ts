@@ -349,11 +349,32 @@ describe('several conditions with a limit', () => {
         });
 
         it('reads a list in full only if that costs less than the candidates it removes', async () => {
-            // One candidate costs about 8 KiB to read, so the 20 KB list of class 0 is not worth reading
-            // to check one feature, but it is for the 29 features of the rare tag.
-            const one = { id: { eq: 5 }, cls: { eq: 0 } };
-            expect(await indexBytes(one, 100, true)).toBeLessThan((await indexBytes(one, 100, false)) / 3);
-            const r1 = await run({ where: one, limit: 100 });
+            // One candidate costs about 32 KiB of index, so a list of more than that is not worth
+            // reading to check one feature. All 50,000 features have a = 0, a list of about 50 KB.
+            const big = buildDataset(
+                [
+                    { name: 'a', type: ColumnType.Int, index: 'btree' },
+                    { name: 'id', type: ColumnType.Int, index: 'btree' },
+                ],
+                Array.from({ length: 50_000 }, (_, i) => ({ a: 0, id: i })),
+            );
+            const bytesOf = async (where: Where, plan: boolean) => {
+                const client = new Counting(big.sidecar);
+                const sc = await SidecarReader.open(client, big.columns);
+                await evaluateWhere(sc, normalizeWhere(where), 100, plan);
+                return client.bytes;
+            };
+            const one = { id: { eq: 5 }, a: { eq: 0 } };
+            expect(await bytesOf(one, false)).toBeGreaterThan(40_000);
+            expect(await bytesOf(one, true)).toBeLessThan((await bytesOf(one, false)) / 3);
+            const got: number[] = [];
+            for await (const f of deserialize(big.data, { sidecar: big.sidecar, where: one, limit: 100 })) {
+                got.push(f.properties?.id as number);
+            }
+            expect(got).toEqual([5]);
+            // A shorter list is read: the 20 KB list of class 0 costs less than the one candidate.
+            const short = { id: { eq: 5 }, cls: { eq: 0 } };
+            const r1 = await run({ where: short, limit: 100 });
             expect(ids(r1.got)).toEqual(expectedIds((row) => row.id === 5 && row.cls === 0));
 
             const some = { tag: { eq: 'rare' }, cls: { eq: 0 } };

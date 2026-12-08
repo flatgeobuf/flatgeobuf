@@ -78,6 +78,10 @@ export interface TestIndex {
     leafEntries?: number;
     /** Children per internal page. */
     fanout?: number;
+    /** More column names after `column`, to make an index of several columns. */
+    extraColumns?: string[];
+    /** Leave out `column` too, to make an index with no columns. */
+    noColumns?: boolean;
     /** Override the directory type or normalization, to make an index of an unknown kind. */
     rawType?: number;
     rawNormalization?: number;
@@ -198,7 +202,11 @@ export function buildSidecar(indexes: TestIndex[]): Uint8Array {
     let blobStart = 0;
     const offsets = indexes.map((ix, i) => {
         const b = blobs[i];
-        const columns = Index.createColumnsVector(builder, [builder.createString(ix.column)]);
+        const names = ix.noColumns ? [] : [ix.column, ...(ix.extraColumns ?? [])];
+        const columns = Index.createColumnsVector(
+            builder,
+            names.map((n) => builder.createString(n)),
+        );
         Index.startIndex(builder);
         Index.addType(builder, ix.rawType ?? (ix.type === 'btree' ? IndexType.BTree : IndexType.Trigram));
         Index.addColumns(builder, columns);

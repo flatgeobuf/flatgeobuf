@@ -16,15 +16,22 @@ use std::cmp::Ordering;
 /// Lists with at most this many offsets (or the limit, if that is more) are read in full: they
 /// take a few KB, and the features they can lead to cost more to read than the list.
 const SMALL_SET: u64 = 1000;
+// Measured with the TypeScript reader against a local server: from 1000 to 100,000 single queries
+// moved from 46% faster to 73% slower (a larger value helped the case where conditions never meet,
+// and hurt queries with a small first list), and from 100 to 1000 nothing changed, so 1000 stays.
 /// Posting lists read together when intersecting.
 const LIST_BATCH: usize = 4;
-/// What reading one candidate feature costs, in bytes of index that could be read instead. A
-/// feature found through an index is usually alone in its neighbourhood, so it costs a request,
-/// which on a remote file takes as long as transferring about 64 KiB, shared by the requests that
-/// run at once: 8 KiB. A guess, not measured. After as many candidates as the lists cost, the
-/// lists are read in full, so that the work is at most about twice what reading all the lists
-/// would have been.
-const CANDIDATE_COST_BYTES: u64 = 8192;
+/// What reading one candidate feature costs, in bytes of index that could be read instead. It
+/// decides when to stop checking features of the shortest list and read the lists in full: after
+/// as many candidates as the lists cost.
+///
+/// Measured with the TypeScript reader, which makes the same choices, against a local server that
+/// adds 10 to 150 ms and limits the rate per request, with 8 requests at once, on 5.4M buildings
+/// and 0.86M names: only the case where the conditions never meet is sensitive to it, and 32 KiB
+/// makes that case 40% faster than 8 KiB, the same from 64 KiB, with no cost to the other queries.
+/// At 128 KiB a query with a selective second condition became 2.7 times slower, since it reads
+/// the lists too late.
+const CANDIDATE_COST_BYTES: u64 = 32768;
 
 /// What a condition asks of a column.
 #[derive(Clone, Debug)]
@@ -589,4 +596,116 @@ pub fn select<S: RangeRead, D: RangeRead>(
         f(k.offset, &feature)?;
     }
     Ok(truncated)
+}
+
+/// Parse conditions written as `OP:COLUMN=VALUE`, for command line tools. The value is read as the
+/// type of the column in the data file header `header` (as returned by [`read_header`]).
+///
+/// `OP` is `eq`, `gt`, `gte`, `lt`, `lte`, `contains` (ignores case) or `contains-cs` (compares
+/// exactly). One `gt` or `gte` and one `lt` or `lte` on the same column make one range. Integers
+/// are decimal, floats accept `nan` and `inf`, booleans are `true` or `false`, and a DateTime is an
+/// RFC 3339 string. Text values are taken as they are, so they can contain `=`.
+///
+/// [`read_header`]: super::read_header
+pub fn parse_conditions<'a>(header: &[u8], specs: &'a [String]) -> Result<Vec<Condition<'a>>> {
+    let head = header
+        .get(8..)
+        .ok_or_else(|| crate::Error::IndexSidecar("truncated header".into()))?;
+    let header = size_prefixed_root_as_header(head)?;
+    let columns = header.columns();
+    let type_of = |name: &str| -> Result<ColumnType> {
+        match columns.and_then(|cols| {
+            (0..cols.len())
+                .find(|&i| cols.get(i).name() == name)
+                .map(|i| cols.get(i).type_())
+        }) {
+            Some(t) => Ok(t),
+            None => fail(format!("the data file has no column {name:?}")),
+        }
+    };
+    let mut out: Vec<Condition<'a>> = Vec::new();
+    // Index in `out` of the range of a column, so that its bounds are combined.
+    let mut ranges: Vec<(&'a str, usize)> = Vec::new();
+    for spec in specs {
+        let Some((op, rest)) = spec.split_once(':') else {
+            return fail(format!(
+                "condition {spec:?} must be OP:COLUMN=VALUE, with OP one of eq, gt, gte, lt, lte, contains, contains-cs"
+            ));
+        };
+        let Some((column, text)) = rest.split_once('=') else {
+            return fail(format!("condition {spec:?} must be OP:COLUMN=VALUE"));
+        };
+        match op {
+            "contains" => out.push(Condition::contains(column, text)),
+            "contains-cs" => out.push(Condition::contains_case_sensitive(column, text)),
+            "eq" => out.push(Condition::eq(column, parse_value(type_of(column)?, text)?)),
+            "gt" | "gte" | "lt" | "lte" => {
+                let v = parse_value(type_of(column)?, text)?;
+                let bound = if op.ends_with('e') {
+                    Bound::Included(v)
+                } else {
+                    Bound::Excluded(v)
+                };
+                let lower_side = op.starts_with('g');
+                let slot = match ranges.iter().find(|(c, _)| *c == column) {
+                    Some(r) => r.1,
+                    None => {
+                        out.push(Condition::range(column, Bound::Unbounded, Bound::Unbounded));
+                        ranges.push((column, out.len() - 1));
+                        out.len() - 1
+                    }
+                };
+                let Op::Range { lower, upper } = &mut out[slot].op else {
+                    return fail("internal error: not a range");
+                };
+                let side = if lower_side { lower } else { upper };
+                if !matches!(side, Bound::Unbounded) {
+                    let which = if lower_side { "lower" } else { "upper" };
+                    return fail(format!("{column:?} has two {which} bounds"));
+                }
+                *side = bound;
+            }
+            _ => {
+                return fail(format!(
+                    "unknown operator {op:?} in {spec:?}, use eq, gt, gte, lt, lte, contains or contains-cs"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Read `text` as a value of a column of type `t`.
+fn parse_value(t: ColumnType, text: &str) -> Result<KeyValue<'_>> {
+    let bad = |what: &str| fail(format!("cannot read {text:?} as {what}"));
+    Ok(match t {
+        ColumnType::Byte | ColumnType::Short | ColumnType::Int | ColumnType::Long => {
+            match text.parse::<i64>() {
+                Ok(v) => KeyValue::Int(v),
+                Err(_) => return bad("an integer"),
+            }
+        }
+        ColumnType::UByte | ColumnType::UShort | ColumnType::UInt | ColumnType::ULong => {
+            match text.parse::<u64>() {
+                Ok(v) => KeyValue::UInt(v),
+                Err(_) => return bad("an unsigned integer"),
+            }
+        }
+        ColumnType::Float | ColumnType::Double => match text.parse::<f64>() {
+            Ok(v) => KeyValue::Float(v),
+            Err(_) => return bad("a number"),
+        },
+        ColumnType::Bool => match text {
+            "true" => KeyValue::Bool(true),
+            "false" => KeyValue::Bool(false),
+            _ => return bad("true or false"),
+        },
+        ColumnType::String => KeyValue::Str(text),
+        ColumnType::DateTime => KeyValue::DateTime(text),
+        _ => {
+            return fail(
+                "this column type cannot be compared: only numbers, booleans, strings and DateTime have an index",
+            );
+        }
+    })
 }

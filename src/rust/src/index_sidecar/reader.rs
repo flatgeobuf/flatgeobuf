@@ -35,7 +35,9 @@ const LIMITED_PAGES_PER_ROUND: usize = 4;
 /// Posting lists fetched per round after the rarest one.
 const LIST_BATCH: usize = 4;
 /// A further posting list is only fetched if it is shorter than this many bytes per remaining
-/// candidate, because reading a candidate feature costs about that much. A guess, not measured.
+/// candidate, because reading a candidate feature costs about that much. Not tuned: with the
+/// TypeScript reader, which makes the same choice, values from 128 to 32768 gave the same times on
+/// the substring queries tried, against a local server that adds 10 to 150 ms per request.
 const FEATURE_COST_BYTES: u64 = 512;
 
 /// Requests and bytes read from the sidecar.

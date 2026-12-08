@@ -165,17 +165,23 @@ export function featureCheck(sidecar: SidecarReader, conds: Condition[]): Featur
  * a few KB, and the features they can lead to cost more to read than the list.
  */
 const SMALL_SET = 1000;
+// Measured with the same local server: from 1000 to 100,000 single queries moved from 46% faster to
+// 73% slower (a larger value helped the case where conditions never meet, and hurt queries with a
+// small first list), and from 100 to 1000 nothing changed, so 1000 stays.
 /** Posting lists read together when intersecting. */
 const LIST_BATCH = 4;
 /**
- * What reading one candidate feature costs, in bytes of index that could be read instead. A
- * feature found through an index is usually alone in its neighbourhood, so it costs a request,
- * which on a remote file takes as long as transferring about 64 KiB, shared by the 8 requests that
- * run at once: 8 KiB. A guess, not measured. It decides when to stop checking features of the
- * shortest list and read the lists in full: after as many candidates as the lists cost, so that
- * the work is at most about twice what reading all the lists would have been.
+ * What reading one candidate feature costs, in bytes of index that could be read instead. It
+ * decides when to stop checking features of the shortest list and read the lists in full: after as
+ * many candidates as the lists cost.
+ *
+ * Measured against a local server that adds 10 to 150 ms and limits the rate per request, with the
+ * 8 requests that run at once, on 5.4M buildings and 0.86M names: only the case where the
+ * conditions never meet is sensitive to it, and 32 KiB makes that case 40% faster than 8 KiB, the
+ * same from 64 KiB, with no cost to the other queries. At 128 KiB a query with a selective
+ * second condition became 2.7 times slower, since it reads the lists too late.
  */
-const CANDIDATE_COST_BYTES = 8192;
+const CANDIDATE_COST_BYTES = 32768;
 
 /**
  * The posting list of one condition, to be read from its start as a prefix, which is the features

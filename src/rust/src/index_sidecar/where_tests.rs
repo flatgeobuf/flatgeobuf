@@ -960,18 +960,46 @@ mod what_is_read {
 
     #[test]
     fn a_list_is_read_in_full_only_if_that_costs_less_than_the_candidates_it_removes() {
+        // One candidate costs about 32 KiB of index, so a list of more than that is not worth
+        // reading to check one feature. All 50,000 features have a = 0, a list of about 50 KB.
+        let columns = [("a", ColumnType::Int), ("id", ColumnType::Int)];
+        let rows: Vec<Vec<Option<V>>> = (0..50_000)
+            .map(|i| vec![Some(V::Int(0)), Some(V::Int(i))])
+            .collect();
+        let data = build_data(&columns, &rows);
+        let mut sidecar = Vec::new();
+        write_sidecar(
+            Cursor::new(&data.bytes),
+            &[IndexSpec::btree("a"), IndexSpec::btree("id")],
+            &mut sidecar,
+        )
+        .unwrap();
+        let bytes_of = |limit: usize| {
+            let mut s = SidecarReader::open(Cursor::new(sidecar.clone()), &data.bytes).unwrap();
+            let mut d =
+                RangeFeatureFetcher::open(Cursor::new(data.bytes.clone()), FetchConfig::default())
+                    .unwrap();
+            s.reset_stats();
+            let conds = [Condition::eq("id", Int(5)), Condition::eq("a", Int(0))];
+            let (got, truncated) = run_with(&mut s, &mut d, &conds, limit);
+            assert_eq!(got, vec![data.offsets[5]]);
+            assert!(!truncated);
+            s.stats().bytes
+        };
+        let full = bytes_of(ALL);
+        assert!(full > 40_000, "{full}");
+        assert!(bytes_of(100) < full / 3, "{} vs {full}", bytes_of(100));
+
+        // A shorter list is read: the 20 KB list of class 0 costs less than the one candidate.
         let f = fixture();
-        // One candidate costs about 8 KiB to read, so the 20 KB list of class 0 is not worth
-        // reading to check one feature.
         let id = f
             .rows
             .iter()
             .find(|r| r.cls == Some(0))
             .map(|r| i64::from(r.id))
             .unwrap();
-        let one = [Condition::eq("id", Int(id)), Condition::eq("cls", Int(0))];
-        assert!(index_bytes(f, &one, 100) < index_bytes(f, &one, ALL) / 3);
-        let (got, truncated) = run(f, &one, 100);
+        let short = [Condition::eq("id", Int(id)), Condition::eq("cls", Int(0))];
+        let (got, truncated) = run(f, &short, 100);
         assert_eq!(got.len(), 1);
         assert!(!truncated);
         let some = [
@@ -1053,5 +1081,195 @@ mod what_is_read {
         assert_eq!(got.len(), 100);
         assert!(truncated);
         assert!(d.reads <= 101 + 202, "{}", d.reads);
+    }
+}
+
+mod parsing {
+    use super::*;
+    use KeyValue::*;
+
+    fn header() -> Vec<u8> {
+        fixture().data.bytes
+            [..12 + u32::from_le_bytes(fixture().data.bytes[8..12].try_into().unwrap()) as usize]
+            .to_vec()
+    }
+
+    fn parse(specs: &[&str]) -> crate::Result<Vec<String>> {
+        let owned: Vec<String> = specs.iter().map(|s| s.to_string()).collect();
+        parse_conditions(&header(), &owned).map(|c| c.iter().map(|c| format!("{c:?}")).collect())
+    }
+
+    fn run_specs(specs: &[&str], limit: usize) -> (Vec<u64>, bool) {
+        let owned: Vec<String> = specs.iter().map(|s| s.to_string()).collect();
+        let conds = parse_conditions(&header(), &owned).unwrap();
+        run(fixture(), &conds, limit)
+    }
+
+    #[test]
+    fn every_column_type_is_read_as_its_type() {
+        let f = fixture();
+        let want = |t: &dyn Fn(&Row) -> bool| -> Vec<u64> {
+            f.rows
+                .iter()
+                .zip(&f.data.offsets)
+                .filter(|(r, _)| t(r))
+                .map(|(_, o)| *o)
+                .collect()
+        };
+        let cases: Vec<(Vec<&str>, Vec<u64>)> = vec![
+            (
+                vec!["eq:cls=0", "eq:flag=true"],
+                want(&|r| r.cls == Some(0) && r.flag),
+            ),
+            (
+                vec!["eq:cls=1", "eq:flag=false"],
+                want(&|r| r.cls == Some(1) && !r.flag),
+            ),
+            (
+                vec!["eq:grp=7", "contains:name=ALPHA"],
+                want(&|r| r.grp == 7 && fold(&r.name).contains("alpha")),
+            ),
+            (
+                vec!["eq:grp=7", "contains-cs:name=Beta"],
+                want(&|r| r.grp == 7 && r.name.contains("Beta")),
+            ),
+            (
+                vec!["gte:id=100", "lt:id=15000", "eq:cls=0"],
+                want(&|r| (100..15_000).contains(&r.id) && r.cls == Some(0)),
+            ),
+            (
+                vec!["gt:id=100", "lte:id=160", "eq:cls=0"],
+                want(&|r| r.id > 100 && r.id <= 160 && r.cls == Some(0)),
+            ),
+            (
+                vec!["lt:id=40", "gt:id=10", "eq:flag=true"],
+                want(&|r| r.id > 10 && r.id < 40 && r.flag),
+            ),
+            (
+                vec!["eq:ub=200", "gte:us=0", "lt:us=60000"],
+                want(&|r| r.ub == 200 && r.us < 60_000),
+            ),
+            (
+                vec!["eq:ul=18446744073709551612", "eq:flag=true"],
+                want(&|r| r.ul == u64::MAX - 3 && r.flag),
+            ),
+            (
+                vec!["gte:by=-128", "lt:by=-100", "eq:flag=false"],
+                want(&|r| r.by >= -128 && r.by < -100 && !r.flag),
+            ),
+            (
+                vec!["eq:big=9007199254740993", "eq:cls=0"],
+                want(&|r| r.big == (1i64 << 53) + 1 && r.cls == Some(0)),
+            ),
+            (
+                vec!["lte:big=-9007199254740995", "eq:cls=0"],
+                want(&|r| r.big <= -(1i64 << 53) - 3 && r.cls == Some(0)),
+            ),
+            (
+                vec!["eq:val=-0", "eq:cls=0"],
+                want(&|r| r.val.is_some_and(|v| v == 0.0) && r.cls == Some(0)),
+            ),
+            (
+                vec!["eq:val=nan", "eq:flag=true"],
+                want(&|r| r.val.is_some_and(f64::is_nan) && r.flag),
+            ),
+            (
+                vec!["gt:val=1e300", "eq:cls=0"],
+                want(&|r| r.val.is_some_and(|v| v.is_nan() || v > 1e300) && r.cls == Some(0)),
+            ),
+            (
+                vec!["gte:val=-inf", "lte:val=0", "lt:grp=10"],
+                want(&|r| r.val.is_some_and(|v| !v.is_nan() && v <= 0.0) && r.grp < 10),
+            ),
+            (
+                vec!["eq:fl=0.1", "eq:cls=0"],
+                want(&|r| r.fl == 0.1f32 && r.cls == Some(0)),
+            ),
+            (
+                vec![
+                    "gte:when=2020-01-02T00:00:00Z",
+                    "lt:when=2020-01-02T06:00:00+01:00",
+                    "eq:flag=true",
+                ],
+                want(&|r| {
+                    r.when_secs >= BASE + 86_400 && r.when_secs < BASE + 86_400 + 5 * 3600 && r.flag
+                }),
+            ),
+            (
+                vec!["eq:tag=rare", "eq:cls=0"],
+                want(&|r| r.tag.as_deref() == Some("rare") && r.cls == Some(0)),
+            ),
+        ];
+        for (specs, expected) in cases {
+            let (got, truncated) = run_specs(&specs, usize::MAX);
+            let mut got = got;
+            got.sort_unstable();
+            assert_eq!(got, expected, "{specs:?}");
+            assert!(!truncated, "{specs:?}");
+            assert!(!expected.is_empty(), "{specs:?} should match something");
+        }
+    }
+
+    #[test]
+    fn a_datetime_is_compared_as_an_instant() {
+        let f = fixture();
+        // A row with class 0 whose value was written in another zone than Z.
+        let (i, row) = f
+            .rows
+            .iter()
+            .enumerate()
+            .find(|(i, r)| r.cls == Some(0) && i % 9 < 2)
+            .unwrap();
+        assert!(!row.when.ends_with('Z'), "{}", row.when);
+        let utc = format_instant(row.when_secs, None);
+        let spec = format!("eq:when={utc}");
+        let (got, truncated) = run_specs(&[&spec, "eq:cls=0"], 10);
+        assert_eq!(got, vec![f.data.offsets[i]]);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn bounds_of_one_column_make_one_range() {
+        let parsed = parse(&["gte:id=1", "eq:cls=0", "lt:id=9"]).unwrap();
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert!(
+            parsed[0].contains("Range")
+                && parsed[0].contains("Included")
+                && parsed[0].contains("Excluded")
+        );
+        // Two ranges on different columns stay two.
+        assert_eq!(parse(&["gte:id=1", "gte:grp=1"]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_text_of_a_value_is_taken_as_it_is() {
+        let parsed = parse(&["contains:name=a=b:c", "eq:tag=x=y"]).unwrap();
+        assert!(parsed[0].contains("a=b:c"), "{parsed:?}");
+        assert!(parsed[1].contains("x=y"), "{parsed:?}");
+    }
+
+    #[test]
+    fn mistakes_are_reported_with_the_text_that_is_wrong() {
+        let err = |specs: &[&str]| parse(specs).unwrap_err().to_string();
+        assert!(err(&["eq:cls"]).contains("OP:COLUMN=VALUE"));
+        assert!(err(&["cls=1"]).contains("OP:COLUMN=VALUE"));
+        assert!(err(&["like:cls=1"]).contains("unknown operator \"like\""));
+        assert!(err(&["eq:nope=1"]).contains("no column \"nope\""));
+        assert!(err(&["eq:cls=abc"]).contains("cannot read \"abc\" as an integer"));
+        assert!(err(&["eq:cls=1.5"]).contains("as an integer"));
+        assert!(err(&["eq:ub=-1"]).contains("as an unsigned integer"));
+        assert!(err(&["eq:flag=yes"]).contains("true or false"));
+        assert!(err(&["eq:val=abc"]).contains("as a number"));
+        assert!(err(&["eq:blob=1"]).contains("cannot be compared"));
+        assert!(err(&["gt:id=1", "gte:id=2"]).contains("two lower bounds"));
+        assert!(err(&["lt:id=1", "lte:id=2"]).contains("two upper bounds"));
+        assert!(parse_conditions(&[1, 2, 3], &[]).is_err());
+        // Conversions that parse but do not fit the column are errors when the query runs.
+        let owned = vec!["eq:ub=300".to_string()];
+        let conds = parse_conditions(&header(), &owned).unwrap();
+        let (mut s, mut d) = readers(fixture());
+        let r = select(&mut s, &mut d, &conds, 10, |_, _| Ok(()));
+        assert!(r.unwrap_err().to_string().contains("out of range"));
+        let _ = (Int(1), UInt(1));
     }
 }
