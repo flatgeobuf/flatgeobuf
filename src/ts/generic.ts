@@ -8,6 +8,7 @@ import {
     readMetadata as readMetadataUrl,
 } from './generic/featurecollection.js';
 import type { HeaderMeta } from './header-meta.js';
+import { deserializeWhere } from './index-sidecar/deserialize.js';
 
 export { ColumnType } from './flat-geobuf/column-type.js';
 export { GeometryType } from './flat-geobuf/geometry-type.js';
@@ -17,7 +18,7 @@ export type HeaderMetaFn = (headerMeta: HeaderMeta) => void;
 
 /**
  * Deserialize FlatGeobuf into generic features.
- * Streams are not supporting spatial filtering.
+ * Streams are not supporting spatial or attribute filtering.
  * @param input Input byte array, stream or URL string
  * @param ctx Deserialize context with fromFeature callback
  */
@@ -48,6 +49,15 @@ function deserializeInput(
     input: Uint8Array | ReadableStream | string,
     ctx: DeserializeContext,
 ): AsyncGenerator<IFeature> {
+    if (ctx.where) {
+        if (input instanceof ReadableStream) {
+            throw new Error('The "where" option needs a byte array or URL input, not a stream');
+        }
+        return deserializeWhere(input, ctx);
+    }
+    if (ctx.limit !== undefined || ctx.truncatedFn !== undefined) {
+        throw new Error('The "limit" and "truncatedFn" options only apply together with "where"');
+    }
     if (ctx.seekableZstd) {
         if (input instanceof ReadableStream) {
             throw new Error('Seekable Zstandard input must be a byte array or URL');
@@ -75,3 +85,14 @@ export type { IFeature, IProperties } from './generic/feature.js';
 export { parseProperties } from './generic/feature.js';
 export { type FromFeatureFn, serialize } from './generic/featurecollection.js';
 export type { ISimpleGeometry } from './generic/geometry.js';
+export type { KeyValue } from './index-sidecar/codec.js';
+export { SidecarError } from './index-sidecar/codec.js';
+export type {
+    RangeBounds,
+    SidecarIndexInfo,
+    SidecarIndexType,
+    SidecarSource,
+    SidecarStats,
+} from './index-sidecar/reader.js';
+export { SidecarReader } from './index-sidecar/reader.js';
+export type { Condition, Where } from './index-sidecar/where.js';

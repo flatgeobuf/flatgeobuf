@@ -16,6 +16,8 @@ rust-version = "1.88.0"
 default = ["http", "default-tls"]
 http = ["bytes", "reqwest"]
 default-tls = ["reqwest?/default-tls"]
+# Experimental attribute index sidecar, see doc/index-sidecar.md
+index-sidecar = []
 
 [dependencies]
 # chore: FlatBuffers does not follow SemVer, but rather uses a format of the date of the release.
@@ -46,6 +48,14 @@ tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 reqwest = { version = "0.13.5", default-features = true }
 geo-types = "0.7.21"
 yocalhost = "0.5.0"
+
+[[example]]
+name = "index_sidecar_write"
+required-features = ["index-sidecar"]
+
+[[example]]
+name = "index_sidecar_query"
+required-features = ["index-sidecar"]
 
 [[bench]]
 name = "read"

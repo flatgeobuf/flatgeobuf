@@ -40,6 +40,8 @@ Encoding of any string value is assumed to be UTF-8.
 
 A changelog of the specification is available [here](doc/format-changelog.md).
 
+An optional attribute index sidecar is specified [here](doc/index-sidecar.md) (draft).
+
 I recommend these blog posts by Horace Williams provides more details and explanations:
 
 * https://worace.works/2022/02/23/kicking-the-tires-flatgeobuf/

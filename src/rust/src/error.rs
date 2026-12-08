@@ -11,6 +11,8 @@ pub enum Error {
     InvalidFlatbuffer(InvalidFlatbuffer),
     IO(std::io::Error),
     UnsupportedGeometryType(String),
+    #[cfg(feature = "index-sidecar")]
+    IndexSidecar(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -25,6 +27,8 @@ impl Display for Error {
             Error::InvalidFlatbuffer(invalid_flatbuffer) => invalid_flatbuffer.fmt(f),
             Error::IO(io) => io.fmt(f),
             Error::UnsupportedGeometryType(s) => f.write_str(s),
+            #[cfg(feature = "index-sidecar")]
+            Error::IndexSidecar(s) => write!(f, "Index sidecar: {s}"),
         }
     }
 }
