@@ -203,6 +203,73 @@ pub(crate) fn key_from_raw(kind: KeyKind, raw: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// True if the key is within the bounds. The index and the check on a feature use this one test.
+pub(crate) fn within_bounds(
+    kind: KeyKind,
+    key: &[u8],
+    lo: &std::ops::Bound<Vec<u8>>,
+    hi: &std::ops::Bound<Vec<u8>>,
+) -> bool {
+    use std::ops::Bound;
+    let above = match lo {
+        Bound::Unbounded => true,
+        Bound::Included(k) => cmp_keys(kind, key, k) != Ordering::Less,
+        Bound::Excluded(k) => cmp_keys(kind, key, k) == Ordering::Greater,
+    };
+    let below = match hi {
+        Bound::Unbounded => true,
+        Bound::Included(k) => cmp_keys(kind, key, k) != Ordering::Greater,
+        Bound::Excluded(k) => cmp_keys(kind, key, k) == Ordering::Less,
+    };
+    above && below
+}
+
+/// Fixed width size of a property value, or `None` for length prefixed values.
+pub(crate) fn fixed_size(t: ColumnType) -> Option<usize> {
+    Some(match t {
+        ColumnType::Byte | ColumnType::UByte | ColumnType::Bool => 1,
+        ColumnType::Short | ColumnType::UShort => 2,
+        ColumnType::Int | ColumnType::UInt | ColumnType::Float => 4,
+        ColumnType::Long | ColumnType::ULong | ColumnType::Double => 8,
+        _ => return None,
+    })
+}
+
+/// Call `f(column_index, raw_value_bytes)` for each property of a feature, the way the writer
+/// reads them when it builds a key, so a value is read the same way when it is checked.
+pub(crate) fn scan_properties(
+    types: &[ColumnType],
+    props: &[u8],
+    mut f: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut pos = 0usize;
+    // Same loop condition as the property reader: tolerate one trailing byte.
+    while pos + 1 < props.len() {
+        let idx = u16::from_le_bytes([props[pos], props[pos + 1]]) as usize;
+        pos += 2;
+        let t = *types
+            .get(idx)
+            .ok_or_else(|| Error::IndexSidecar("property column out of range".into()))?;
+        let len = match fixed_size(t) {
+            Some(n) => n,
+            None => {
+                let b = props
+                    .get(pos..pos + 4)
+                    .ok_or_else(|| Error::IndexSidecar("truncated property".into()))?;
+                pos += 4;
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+            }
+        };
+        let end = pos.checked_add(len).filter(|&e| e <= props.len());
+        let Some(end) = end else {
+            return fail("property runs past the end of the feature");
+        };
+        f(idx, &props[pos..end])?;
+        pos = end;
+    }
+    Ok(())
+}
+
 /// Key bytes for a query value.
 pub(crate) fn key_from_query(kind: KeyKind, v: KeyValue) -> Result<Vec<u8>> {
     match (kind, v) {

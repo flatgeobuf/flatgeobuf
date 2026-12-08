@@ -1,5 +1,7 @@
 use super::MAGIC;
-use super::codec::{KeyKind, KeyValue, case_fold, cmp_keys, fail, key_from_query, trigrams};
+use super::codec::{
+    KeyKind, KeyValue, case_fold, cmp_keys, fail, key_from_query, trigrams, within_bounds,
+};
 use super::index_generated::{IndexType, Normalization, size_prefixed_root_as_directory};
 use super::tree::{
     ChildEntry, LeafEntry, Loc, MAX_OFFSET_VARINT, MAX_READ, RangeRead, decode_list_prefix,
@@ -58,6 +60,31 @@ struct Idx {
     root_offset: u64,
     root_length: u64,
     height: u8,
+}
+
+/// The posting list of one key, of which a prefix can be read. Its size is known from the leaf
+/// entry, so getting a handle reads no list. Offsets are ascending, so a prefix holds the features
+/// that come first in the file.
+pub(crate) struct ListHandle {
+    idx: Idx,
+    entry: Option<LeafEntry>,
+    /// Number of features in the list: 0 if the key is not in the index.
+    pub count: u64,
+    /// Bytes of the list, 0 for a key of one feature, which is stored in the leaf.
+    pub list_bytes: u64,
+}
+
+impl ListHandle {
+    fn new(idx: Idx, entry: Option<LeafEntry>) -> Self {
+        let count = entry.as_ref().map_or(0, |e| e.count);
+        let list_bytes = entry.as_ref().map_or(0, list_len);
+        Self {
+            idx,
+            entry,
+            count,
+            list_bytes,
+        }
+    }
 }
 
 pub struct SidecarReader<R: RangeRead> {
@@ -247,6 +274,91 @@ impl<R: RangeRead> SidecarReader<R> {
 
     pub fn has_trigram(&self, column: &str) -> bool {
         self.find(column, IndexType::Trigram).is_some()
+    }
+
+    /// The key kind of the B-tree index on a column.
+    pub(crate) fn key_kind(&self, column: &str) -> Result<KeyKind> {
+        match self.find(column, IndexType::BTree) {
+            Some(idx) => Ok(idx.kind),
+            None => fail(format!("no B-tree index on {column:?}")),
+        }
+    }
+
+    /// Run `f` with another limit, then restore the limit that was set.
+    pub(crate) fn with_limit<T>(
+        &mut self,
+        limit: usize,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let before = std::mem::replace(&mut self.limit, limit);
+        let out = f(self);
+        self.limit = before;
+        out
+    }
+
+    /// The posting list of a key of a B-tree index, without reading it.
+    pub(crate) fn eq_list(&mut self, column: &str, value: KeyValue) -> Result<ListHandle> {
+        let Some(idx) = self.find(column, IndexType::BTree) else {
+            return fail(format!("no B-tree index on {column:?}"));
+        };
+        let key = key_from_query(idx.kind, value)?;
+        let entry = self.point_entries(&idx, &[key])?.remove(0);
+        Ok(ListHandle::new(idx, entry))
+    }
+
+    /// The posting list of the rarest trigram of a pattern, without reading it. Every feature
+    /// that contains the pattern is in it. It is empty if a trigram is not in the index, so no
+    /// feature can match. `None` if the pattern has fewer than 3 code points.
+    pub(crate) fn trigram_list(
+        &mut self,
+        column: &str,
+        pattern: &str,
+    ) -> Result<Option<ListHandle>> {
+        let Some(idx) = self.find(column, IndexType::Trigram) else {
+            return fail(format!("no trigram index on {column:?}"));
+        };
+        let folded = case_fold(pattern);
+        if folded.chars().count() < 3 {
+            return Ok(None);
+        }
+        let mut rarest: Option<LeafEntry> = None;
+        for found in self.point_entries(&idx, &trigrams(&folded))? {
+            let Some(e) = found else {
+                return Ok(Some(ListHandle::new(idx, None)));
+            };
+            if rarest.as_ref().is_none_or(|r| e.count < r.count) {
+                rarest = Some(e);
+            }
+        }
+        Ok(Some(ListHandle::new(idx, rarest)))
+    }
+
+    /// The first `n` offsets of each list, or all of them if there are fewer, in one batch.
+    /// Only the bytes of those offsets are read.
+    pub(crate) fn take_lists(&mut self, wanted: &[(&ListHandle, u64)]) -> Result<Vec<Vec<u64>>> {
+        let mut out: Vec<Vec<u64>> = vec![Vec::new(); wanted.len()];
+        let mut ranges = Vec::new();
+        // (slot, count, offsets wanted) of each range.
+        let mut slots = Vec::new();
+        for (i, (h, n)) in wanted.iter().enumerate() {
+            let n = (*n).min(h.count);
+            let Some(e) = &h.entry else { continue };
+            if n == 0 {
+                continue;
+            }
+            match e.loc {
+                Loc::Inline(o) => out[i] = vec![o],
+                Loc::List { offset, length } => {
+                    let bytes = length.min(n.saturating_mul(MAX_OFFSET_VARINT));
+                    ranges.push((h.idx.offset.saturating_add(offset), bytes));
+                    slots.push((i, e.count, n));
+                }
+            }
+        }
+        for (b, (i, count, n)) in self.read_many(&ranges)?.into_iter().zip(slots) {
+            out[i] = decode_list_prefix(&b, count, n)?;
+        }
+        Ok(out)
     }
 
     fn find(&self, column: &str, t: IndexType) -> Option<Idx> {
@@ -597,7 +709,7 @@ impl<R: RangeRead> SidecarReader<R> {
     ///
     /// All trigrams are looked up together, one batch per tree level. The rarest posting
     /// list is fetched first. Further lists are fetched only while they are cheaper than the
-    /// candidates they can remove, taking a candidate to cost [`FEATURE_COST_BYTES`].
+    /// candidates they can remove, taking a candidate to cost 512 bytes.
     pub fn substring(&mut self, column: &str, pattern: &str) -> Result<Option<Vec<u64>>> {
         let Some(idx) = self.find(column, IndexType::Trigram) else {
             return fail(format!("no trigram index on {column:?}"));
@@ -661,17 +773,7 @@ struct Walk<'a> {
 
 fn push_leaf(idx: &Idx, page: &[u8], w: &mut Walk) -> Result<()> {
     for e in parse_leaf(page, idx.kind, idx.length)? {
-        let above = match w.lo {
-            Bound::Unbounded => true,
-            Bound::Included(k) => cmp_keys(idx.kind, &e.key, k) != Ordering::Less,
-            Bound::Excluded(k) => cmp_keys(idx.kind, &e.key, k) == Ordering::Greater,
-        };
-        let below = match w.hi {
-            Bound::Unbounded => true,
-            Bound::Included(k) => cmp_keys(idx.kind, &e.key, k) != Ordering::Greater,
-            Bound::Excluded(k) => cmp_keys(idx.kind, &e.key, k) == Ordering::Less,
-        };
-        if above && below {
+        if within_bounds(idx.kind, &e.key, w.lo, w.hi) {
             *w.found += e.count;
             w.out.push(e);
         }
@@ -772,6 +874,14 @@ impl<R: RangeRead> RangeFeatureFetcher<R> {
     pub fn reset_stats(&mut self) {
         self.stats = Stats::default();
         self.reads = 0;
+    }
+
+    /// A feature made from the bytes of one, as kept from an earlier read.
+    pub(crate) fn feature_from(&self, bytes: Vec<u8>) -> FgbFeature {
+        FgbFeature {
+            header_buf: self.fbs.header_buf.clone(),
+            feature_buf: bytes,
+        }
     }
 
     /// The start of the data file through the end of its header, as read by `open`.

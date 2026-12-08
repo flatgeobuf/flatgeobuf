@@ -1,5 +1,5 @@
 use super::MAGIC;
-use super::codec::{KeyKind, case_fold, cmp_keys, fail, key_from_raw, trigrams};
+use super::codec::{KeyKind, case_fold, cmp_keys, fail, key_from_raw, scan_properties, trigrams};
 use super::index_generated::{
     Directory, DirectoryArgs, Index, IndexArgs, IndexType, Normalization,
     finish_size_prefixed_directory_buffer,
@@ -48,51 +48,6 @@ impl IndexSpec {
             kind: IndexKind::Trigram,
         }
     }
-}
-
-/// Fixed width size of a property value, or `None` for length prefixed values.
-fn fixed_size(t: ColumnType) -> Option<usize> {
-    Some(match t {
-        ColumnType::Byte | ColumnType::UByte | ColumnType::Bool => 1,
-        ColumnType::Short | ColumnType::UShort => 2,
-        ColumnType::Int | ColumnType::UInt | ColumnType::Float => 4,
-        ColumnType::Long | ColumnType::ULong | ColumnType::Double => 8,
-        _ => return None,
-    })
-}
-
-/// Call `f(column_index, raw_value_bytes)` for each property of a feature.
-fn scan_properties(
-    types: &[ColumnType],
-    props: &[u8],
-    mut f: impl FnMut(usize, &[u8]) -> Result<()>,
-) -> Result<()> {
-    let mut pos = 0usize;
-    // Same loop condition as the property reader: tolerate one trailing byte.
-    while pos + 1 < props.len() {
-        let idx = u16::from_le_bytes([props[pos], props[pos + 1]]) as usize;
-        pos += 2;
-        let t = *types
-            .get(idx)
-            .ok_or_else(|| Error::IndexSidecar("property column out of range".into()))?;
-        let len = match fixed_size(t) {
-            Some(n) => n,
-            None => {
-                let b = props
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| Error::IndexSidecar("truncated property".into()))?;
-                pos += 4;
-                u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
-            }
-        };
-        let end = pos.checked_add(len).filter(|&e| e <= props.len());
-        let Some(end) = end else {
-            return fail("property runs past the end of the feature");
-        };
-        f(idx, &props[pos..end])?;
-        pos = end;
-    }
-    Ok(())
 }
 
 struct Plan {

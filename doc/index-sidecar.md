@@ -177,7 +177,8 @@ A reader that keeps the internal pages in memory skips step 1 for later lookups.
   the value found in the feature as the writer builds the key of an indexed value (section 8,
   including `-0` and NaN for floats and the instant for DateTime) and compare the key bytes, and
   MUST NOT convert 64 bit integers to a floating point number first. A feature without a value
-  for the column is in no index and fails the condition.
+  for the column is in no index and fails the condition. The Rust crate does this in
+  `index_sidecar::select` and the TypeScript package in the `where` option.
 - **Parallel requests.** Requests that do not depend on each other MAY be issued
   together. A multi-key query, such as the trigram lookups of a substring query,
   can descend all keys level by level with one batch of requests per level, and
