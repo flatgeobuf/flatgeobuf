@@ -1,5 +1,15 @@
 # Changelog
 
+## [7.1.0] - 2026-12-08
+
+- [rust] Experimental attribute index sidecar behind the new `index-sidecar` feature, see
+  `doc/index-sidecar.md`. The format is a draft and may change. `index_sidecar::write_sidecar` writes
+  B-tree and trigram indexes for a data file, `SidecarReader` and `RangeFeatureFetcher` read them
+  with range requests, and `index_sidecar::select` returns the features that satisfy several
+  conditions (equality, range, substring) with a result limit, 100 by default in the readers.
+  The examples `index_sidecar_write` and `index_sidecar_query` build a sidecar and run queries.
+  Nothing changes for code that does not enable the feature.
+
 ## [7.0.0] - 2026-12-02
 
 - [rust] **Breaking:** Adopt the async parts of [`http-range-client`](https://github.com/pka/http-range-client)
