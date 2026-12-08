@@ -195,6 +195,33 @@ async fn read_http_node_items<T: AsyncHttpRangeClient>(
     Ok(node_items)
 }
 
+/// Index of the first child of the branch node at `pos` on `level`, which is what the node's
+/// `offset` must be.
+///
+/// The children of the node at place `i` of its level are the nodes from place `i * node_size`
+/// of the level below (see `PackedRTree::generate_nodes`), so the offset can have one value only.
+/// A search uses the offset as a node index, and the offset comes from the file: any other value
+/// is refused here, before it is used.
+fn first_child_index(
+    level_bounds: &[Range<usize>],
+    level: usize,
+    pos: usize,
+    node_size: u16,
+    offset: u64,
+) -> Result<usize> {
+    let first_child =
+        level_bounds[level - 1].start + (pos - level_bounds[level].start) * node_size as usize;
+    if offset != first_child as u64 {
+        return Err(Error::IO(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "index node {pos} has offset {offset}, but its children start at node {first_child}"
+            ),
+        )));
+    }
+    Ok(first_child)
+}
+
 #[derive(Debug)]
 /// Bbox filter search result
 pub struct SearchResultItem {
@@ -567,7 +594,14 @@ impl PackedRTree {
                         index: pos - leaf_nodes_offset,
                     });
                 } else {
-                    queue.push_back((node_item.offset as usize, level - 1));
+                    let first_child = first_child_index(
+                        &self.level_bounds,
+                        level,
+                        pos,
+                        self.branching_factor,
+                        node_item.offset,
+                    )?;
+                    queue.push_back((first_child, level - 1));
                 }
             }
         }
@@ -633,7 +667,8 @@ impl PackedRTree {
                     trace!("pushing leaf node. index: {index}, offset: {offset}");
                     results.push(SearchResultItem { offset, index });
                 } else {
-                    let offset = node_item.offset as usize;
+                    let offset =
+                        first_child_index(&level_bounds, level, pos, node_size, node_item.offset)?;
                     let prev_level = level - 1;
                     trace!("pushing branch node. prev_level: {prev_level}, offset: {offset}");
                     queue.push_back((offset, prev_level));
@@ -708,8 +743,14 @@ impl PackedRTree {
                     }
                 } else {
                     let children_level = node_range.level - 1;
-                    let mut children_nodes = node_item.offset as usize
-                        ..(node_item.offset + branching_factor as u64) as usize;
+                    let first_child = first_child_index(
+                        &level_bounds,
+                        node_range.level,
+                        node_range.nodes.start + node_pos,
+                        branching_factor,
+                        node_item.offset,
+                    )?;
+                    let mut children_nodes = first_child..first_child + branching_factor as usize;
                     if children_level == 0 {
                         // These children are leaf nodes.
                         //
@@ -1230,5 +1271,247 @@ mod tests {
         assert!((restored.extent().min_x - tree.extent().min_x).abs() < 1e-9);
         assert!((restored.extent().max_x - tree.extent().max_x).abs() < 1e-9);
         Ok(())
+    }
+
+    /// A query box that every item of [`diagonal_tree`] intersects.
+    const EVERYTHING: [f64; 4] = [-1.0, -1.0, 1e9, 1e9];
+
+    /// A serialized tree over `num_items` unit squares along the diagonal.
+    fn diagonal_tree(num_items: usize, node_size: u16) -> Vec<u8> {
+        let mut nodes: Vec<NodeItem> = (0..num_items)
+            .map(|i| NodeItem::bounds(i as f64, i as f64, i as f64 + 1.0, i as f64 + 1.0))
+            .collect();
+        let extent = calc_extent(&nodes);
+        hilbert_sort(&mut nodes, &extent);
+        for (i, node) in nodes.iter_mut().enumerate() {
+            node.offset = (i * 100) as u64;
+        }
+        let tree = PackedRTree::build(nodes, &extent, node_size).unwrap();
+        let mut data = Vec::new();
+        tree.stream_write(&mut data).unwrap();
+        data
+    }
+
+    fn offset_of(tree_data: &[u8], node: usize) -> u64 {
+        let at = node * size_of::<NodeItem>() + 32;
+        u64::from_le_bytes(tree_data[at..at + 8].try_into().unwrap())
+    }
+
+    fn set_offset(tree_data: &mut [u8], node: usize, offset: u64) {
+        let at = node * size_of::<NodeItem>() + 32;
+        tree_data[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+    }
+
+    fn assert_invalid_index<T>(result: crate::Result<T>, what: &str) {
+        match result {
+            Err(crate::Error::IO(e)) if e.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(e) => panic!("{what}: expected an invalid data error, got {e:?}"),
+            Ok(_) => panic!("{what}: expected an invalid data error, got Ok"),
+        }
+    }
+
+    /// The damaged trees of the regression tests below: a branch node (the root of a two level
+    /// tree, and a node of a middle level of a four level tree with 300, 19, 2 and 1 nodes) with
+    /// each of several offsets that are not the index of its first child.
+    fn trees_with_a_wrong_branch_offset() -> Vec<(usize, Vec<u8>, String)> {
+        let mut trees = Vec::new();
+        for (num_items, node, first_child) in [(19usize, 0usize, 1u64), (300, 2, 19)] {
+            let sound = diagonal_tree(num_items, PackedRTree::DEFAULT_NODE_SIZE);
+            assert_eq!(offset_of(&sound, node), first_child);
+            let num_nodes = (sound.len() / size_of::<NodeItem>()) as u64;
+            let mut offsets = vec![
+                0,
+                first_child - 1,
+                first_child + 1,
+                num_nodes - 1,
+                num_nodes,
+                u64::MAX / 2,
+                u64::MAX,
+            ];
+            offsets.dedup();
+            for offset in offsets {
+                let mut data = sound.clone();
+                set_offset(&mut data, node, offset);
+                let what = format!("{num_items} items, node {node} with offset {offset}");
+                trees.push((num_items, data, what));
+            }
+        }
+        trees
+    }
+
+    // A branch node's offset is the index of its first child, and the node's own position
+    // already determines it. The searches rely on that when they refuse any other offset.
+    #[test]
+    fn branch_offsets_follow_from_node_positions() {
+        for node_size in [2u16, 3, 16, 64] {
+            for num_items in [1usize, 2, 3, 15, 16, 17, 255, 256, 257, 4097] {
+                let data = diagonal_tree(num_items, node_size);
+                let tree = PackedRTree::from_buf(&mut &data[..], num_items, node_size).unwrap();
+                for level in 1..tree.level_bounds.len() {
+                    for pos in tree.level_bounds[level].clone() {
+                        let first_child = tree.level_bounds[level - 1].start
+                            + (pos - tree.level_bounds[level].start) * node_size as usize;
+                        assert_eq!(
+                            tree.node_items[pos].offset, first_child as u64,
+                            "{num_items} items, node size {node_size}, level {level}, node {pos}"
+                        );
+                    }
+                }
+                let [min_x, min_y, max_x, max_y] = EVERYTHING;
+                let found = tree.search(min_x, min_y, max_x, max_y).unwrap();
+                assert_eq!(found.len(), num_items);
+                let found = PackedRTree::stream_search(
+                    &mut Cursor::new(&data),
+                    num_items,
+                    node_size,
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                )
+                .unwrap();
+                assert_eq!(found.len(), num_items);
+            }
+        }
+    }
+
+    // Regression: a branch node's offset comes from the file and was used as a node index
+    // unchecked. For an offset past the node's level `stream_search` panicked with "attempt to
+    // subtract with overflow" (in release builds, "capacity overflow" in `Vec::with_capacity`),
+    // and for one that led back up the tree both searches underflowed the level counter. Any
+    // offset other than the index of the node's first child must be an error.
+    #[test]
+    fn search_rejects_a_branch_offset_that_is_not_the_first_child() {
+        let [min_x, min_y, max_x, max_y] = EVERYTHING;
+        for (num_items, data, what) in trees_with_a_wrong_branch_offset() {
+            let node_size = PackedRTree::DEFAULT_NODE_SIZE;
+            let tree = PackedRTree::from_buf(&mut &data[..], num_items, node_size).unwrap();
+            assert_invalid_index(tree.search(min_x, min_y, max_x, max_y), &what);
+            assert_invalid_index(
+                PackedRTree::stream_search(
+                    &mut Cursor::new(&data),
+                    num_items,
+                    node_size,
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                ),
+                &what,
+            );
+        }
+    }
+
+    // The offset is checked where a search follows it, so a wrong one in a part of the tree
+    // that the query does not visit goes unnoticed.
+    #[test]
+    fn search_checks_only_the_nodes_it_visits() -> Result<()> {
+        let num_items = 300;
+        let node_size = PackedRTree::DEFAULT_NODE_SIZE;
+        let mut data = diagonal_tree(num_items, node_size);
+        // Node 21 is the last node of the level above the leaves.
+        let node = NodeItem::from_bytes(&data[21 * 40..22 * 40])?;
+        assert_eq!(node.offset, 310);
+        set_offset(&mut data, 21, 0);
+
+        // Five items at the end of the diagonal that the node does not cover.
+        let from = if node.min_x > 150.0 { 10.5 } else { 250.5 };
+        let apart = [from, from, from + 4.0, from + 4.0];
+        assert!(!NodeItem::bounds(apart[0], apart[1], apart[2], apart[3]).intersects(&node));
+
+        for (query, visits_the_node) in [(apart, false), (EVERYTHING, true)] {
+            let [min_x, min_y, max_x, max_y] = query;
+            let tree = PackedRTree::from_buf(&mut &data[..], num_items, node_size)?;
+            let found = tree.search(min_x, min_y, max_x, max_y);
+            let found_in_stream = PackedRTree::stream_search(
+                &mut Cursor::new(&data),
+                num_items,
+                node_size,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            );
+            if visits_the_node {
+                assert_invalid_index(found, "search");
+                assert_invalid_index(found_in_stream, "stream_search");
+            } else {
+                assert_eq!(found?.len(), 5);
+                assert_eq!(found_in_stream?.len(), 5);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "http")]
+    mod http_search {
+        use super::*;
+        use crate::http_range_client::{HttpError, Result as HttpResult};
+        use bytes::Bytes;
+
+        struct MemoryClient(Vec<u8>);
+
+        impl AsyncHttpRangeClient for MemoryClient {
+            async fn get_range(&self, _url: &str, range: &str) -> HttpResult<Bytes> {
+                let (begin, end) = range
+                    .strip_prefix("bytes=")
+                    .and_then(|r| r.split_once('-'))
+                    .map(|(b, e)| (b.parse::<usize>().unwrap(), e.parse::<usize>().unwrap()))
+                    .expect("well formed range");
+                if begin >= self.0.len() {
+                    return Err(HttpError::HttpStatus(416));
+                }
+                let end = min(end, self.0.len() - 1);
+                Ok(Bytes::copy_from_slice(&self.0[begin..=end]))
+            }
+
+            async fn head_response_header(
+                &self,
+                _url: &str,
+                _header: &str,
+            ) -> HttpResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        async fn search_everything(
+            tree_data: &[u8],
+            num_items: usize,
+        ) -> crate::Result<Vec<HttpSearchResultItem>> {
+            let client = MemoryClient(tree_data.to_vec());
+            let mut client = AsyncBufferedHttpRangeClient::with(client, "memory://index");
+            let [min_x, min_y, max_x, max_y] = EVERYTHING;
+            PackedRTree::http_stream_search(
+                &mut client,
+                0,
+                num_items,
+                PackedRTree::DEFAULT_NODE_SIZE,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                256 * 1024,
+            )
+            .await
+        }
+
+        #[tokio::test]
+        async fn finds_every_item_of_a_sound_index() {
+            for num_items in [1usize, 16, 17, 19, 300, 4097] {
+                let data = diagonal_tree(num_items, PackedRTree::DEFAULT_NODE_SIZE);
+                let found = search_everything(&data, num_items).await.unwrap();
+                assert_eq!(found.len(), num_items, "{num_items} items");
+            }
+        }
+
+        // Regression: `http_stream_search` used the same unchecked offset to choose the nodes
+        // to request, so a wrong one returned nodes of another level as features, or overflowed
+        // on the way to the request.
+        #[tokio::test]
+        async fn rejects_a_branch_offset_that_is_not_the_first_child() {
+            for (num_items, data, what) in trees_with_a_wrong_branch_offset() {
+                assert_invalid_index(search_everything(&data, num_items).await, &what);
+            }
+        }
     }
 }
