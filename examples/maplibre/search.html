@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta content="text/html; charset=utf-8" http-equiv="Content-Type"/>
+    <link rel="stylesheet" href="/examples/site.css" />
+    <link href="https://unpkg.com/maplibre-gl@6.11.2/dist/maplibre-gl.css" rel="stylesheet" />
+    <script type="module">
+        import * as maplibregl from "https://unpkg.com/maplibre-gl@6.11.2/dist/maplibre-gl.mjs";
+
+        window.maplibregl = maplibregl;
+    </script>
+    <script src="https://unpkg.com/flatgeobuf@4.7.0/dist/flatgeobuf-geojson.min.js"></script>
+
+    <style>
+        #map { height: 480px; }
+        #form { margin: 8px 0; }
+        #form label { margin-right: 12px; }
+        #status { margin: 4px 0; font-style: italic; }
+    </style>
+</head>
+<body>
+    <ul class="primary-navigation">
+        <li>
+            <a href="/examples/leaflet/large.html">Leaflet Example</a>
+        </li>
+        <li>
+            <a href="/examples/openlayers/large.html">OpenLayers Example</a>
+        </li>
+        <li class="active">
+            MapLibre Example
+        </li>
+    </ul>
+    <ul class="secondary-navigation">
+        <li><a href="/examples/maplibre/">Basic Example</a></li>
+        <li><a href="/examples/maplibre/filtered.html">Filter By Rect</a></li>
+        <li><a href="/examples/maplibre/large.html">Filtering a Large Dataset</a></li>
+        <li><a href="/examples/maplibre/buildings.html">Buildings in Denmark</a></li>
+        <li class="active">Attribute Index Search</li>
+        <li><a href="/examples/maplibre/largezst.html">Seekable Zstandard</a></li>
+    </ul>
+
+    <form id="form">
+        <label>Name contains <input id="name" value="slot" /></label>
+        <label>Class
+            <select id="class">
+                <option value="">any</option>
+                <option>residential</option>
+                <option>commercial</option>
+                <option>industrial</option>
+                <option>agricultural</option>
+                <option>religious</option>
+                <option>education</option>
+                <option>service</option>
+            </select>
+        </label>
+        <label>Min height (m) <input id="height" type="number" min="0" style="width:4em" /></label>
+        <button type="submit">Search</button>
+    </form>
+    <div id="status"></div>
+    <div id="map"></div>
+    <script>
+    document.addEventListener("DOMContentLoaded", () => {
+        const url = "https://flatgeobuf.septima.dk/overture-buildings-dk.fgb";
+        const map = new maplibregl.Map({
+            container: "map",
+            style: "https://demotiles.maplibre.org/style.json",
+            center: [10.5, 56],
+            zoom: 5,
+        });
+        const status = document.getElementById("status");
+
+        function escapeHtml(s) {
+            const d = document.createElement("div");
+            d.textContent = s;
+            return d.innerHTML;
+        }
+
+        async function search() {
+            // The sidecar https://flatgeobuf.septima.dk/overture-buildings-dk.fgb.fgx is found
+            // automatically by appending .fgx to the url.
+            const where = {};
+            const name = document.getElementById("name").value.trim();
+            const cls = document.getElementById("class").value;
+            const height = document.getElementById("height").value;
+            if (name) where.name = { contains: name };
+            if (cls) where.class = { eq: cls };
+            if (height !== "") where.height = { gte: Number(height) };
+            if (Object.keys(where).length === 0) {
+                status.textContent = "Enter at least one condition.";
+                return;
+            }
+
+            status.textContent = "Searching...";
+            const t0 = performance.now();
+            let truncated = false;
+            const fc = { type: "FeatureCollection", features: [] };
+            try {
+                for await (const f of flatgeobuf.deserialize(url, { where, limit: 100, truncatedFn: (t) => { truncated = t; } })) {
+                    fc.features.push(f);
+                }
+            } catch (e) {
+                status.textContent = `Error: ${e.message}`;
+                return;
+            }
+            const ms = Math.round(performance.now() - t0);
+            status.textContent = `${fc.features.length}${truncated ? "+" : ""} buildings in ${ms} ms`
+                + (truncated ? " (limited to the first 100 matches)" : "");
+            map.getSource("hits").setData(fc);
+
+            if (fc.features.length > 0) {
+                const b = new maplibregl.LngLatBounds();
+                const extend = (c) => {
+                    if (Array.isArray(c[0])) {
+                        for (const x of c) extend(x);
+                    } else {
+                        b.extend(c);
+                    }
+                };
+                for (const f of fc.features) extend(f.geometry.coordinates);
+                map.fitBounds(b, { padding: 40, maxZoom: 17 });
+            }
+        }
+
+        map.on("load", () => {
+            map.addSource("hits", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+            map.addLayer({ id: "hits-fill", type: "fill", source: "hits", paint: { "fill-color": "#E31A1C", "fill-opacity": 0.5 } });
+            map.addLayer({ id: "hits-line", type: "line", source: "hits", paint: { "line-color": "#BD0026", "line-width": 2 } });
+            map.addLayer({ id: "hits-point", type: "circle", source: "hits", filter: ["==", "$type", "Point"], paint: { "circle-color": "#E31A1C", "circle-radius": 5 } });
+            map.on("click", "hits-fill", (e) => {
+                const p = e.features[0].properties;
+                new maplibregl.Popup().setLngLat(e.lngLat)
+                    .setHTML(`${escapeHtml(p.name || "(no name)")}<br>${escapeHtml(p.class || "")} ${p.height ? `${escapeHtml(String(p.height))} m` : ""}`)
+                    .addTo(map);
+            });
+            document.getElementById("form").addEventListener("submit", (e) => { e.preventDefault(); search(); });
+            search();
+        });
+    });
+    </script>
+    <p>
+        This searches the same 1.7GB file of buildings as the other large example, but by
+        attribute instead of by area. Next to the data file there is an index sidecar,
+        <code>overture-buildings-dk.fgb.fgx</code> (22MB), with a trigram index on
+        <code>name</code> and B-tree indexes on <code>class</code> and <code>height</code>.
+        A query reads only the index pages it needs and then the matching features, using
+        HTTP range requests. No server is involved, and the whole file is never downloaded.
+    </p>
+    <p>
+        At most 100 features are returned by default, since a common value or short
+        substring would otherwise match a large part of the file. Click a building to see its
+        attributes. Attribute indexes are experimental; see the
+        <a href="https://github.com/flatgeobuf/flatgeobuf/blob/master/doc/index-sidecar.md">sidecar specification</a>.
+    </p>
+</body>
+</html>
