@@ -121,6 +121,8 @@ mod header_generated;
 pub mod http_range_client;
 #[cfg(feature = "http")]
 mod http_reader;
+#[cfg(feature = "index-sidecar")]
+pub mod index_sidecar;
 pub mod packed_r_tree;
 mod properties_reader;
 

@@ -17,7 +17,7 @@ export function serialize(geojson: GeoJsonFeatureCollection, crsCode = 0): Uint8
 /**
  * Deserialize FlatGeobuf into GeoJSON features
  * @param input Input byte array, stream or URL string
- * @param options Optional deserializer options (rect, headerMetaFn, headers, nocache)
+ * @param options Optional deserializer options (rect, headerMetaFn, headers, nocache, signal)
  */
 export function deserialize(
     input: Uint8Array | ReadableStream | string,
