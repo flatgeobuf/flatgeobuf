@@ -49,7 +49,7 @@
     </p>
     <form id="form">
         <label>Name contains
-            <input id="name" value="slot" placeholder="e.g. slot, kirke, skole" />
+            <input id="name" value="slot" placeholder="e.g. slot, hospital" />
             <small>Part of the name, ignoring case</small>
         </label>
         <label>Building type
@@ -68,6 +68,8 @@
                 <option>kindergarten</option>
                 <option>university</option>
                 <option>hospital</option>
+                <option>cathedral</option>
+                <option>stadium</option>
                 <option>hotel</option>
                 <option>warehouse</option>
                 <option>barn</option>
@@ -84,9 +86,9 @@
     <div id="examples">
         Try:
         <button type="button" data-name="slot">Castles (name: slot)</button>
-        <button type="button" data-name="kirke">Churches (name: kirke)</button>
-        <button type="button" data-class="hospital">Hospitals</button>
-        <button type="button" data-height="60">Tall buildings (60 m+)</button>
+        <button type="button" data-class="cathedral">Cathedrals</button>
+        <button type="button" data-class="stadium">Stadiums</button>
+        <button type="button" data-height="100">Skyscrapers (100 m+)</button>
     </div>
     <div id="status"></div>
     <div id="map"></div>
@@ -152,31 +154,48 @@
                 : `${fc.features.length}${truncated ? "+" : ""} buildings in ${ms} ms${truncated ? " (showing the first 100 matches; narrow the search to see others)" : ""}`;
             map.getSource("hits").setData(fc);
 
-            if (fc.features.length > 0) {
-                const b = new maplibregl.LngLatBounds();
+            // A building is a few metres across, far too small to see when the map is zoomed out
+            // to show all hits, so also mark each hit with a point at the middle of its bounding box.
+            const markers = { type: "FeatureCollection", features: [] };
+            const bounds = new maplibregl.LngLatBounds();
+            for (const f of fc.features) {
+                const fb = new maplibregl.LngLatBounds();
                 const extend = (c) => {
                     if (Array.isArray(c[0])) {
                         for (const x of c) extend(x);
                     } else {
-                        b.extend(c);
+                        fb.extend(c);
                     }
                 };
-                for (const f of fc.features) extend(f.geometry.coordinates);
-                map.fitBounds(b, { padding: 40, maxZoom: 17 });
+                extend(f.geometry.coordinates);
+                const c = fb.getCenter();
+                bounds.extend(fb);
+                markers.features.push({
+                    type: "Feature",
+                    properties: f.properties,
+                    geometry: { type: "Point", coordinates: [c.lng, c.lat] },
+                });
             }
+            map.getSource("markers").setData(markers);
+            if (fc.features.length > 0) map.fitBounds(bounds, { padding: 60, maxZoom: 16 });
         }
 
         map.on("load", () => {
             map.addSource("hits", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+            map.addSource("markers", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
             map.addLayer({ id: "hits-fill", type: "fill", source: "hits", paint: { "fill-color": "#E31A1C", "fill-opacity": 0.5 } });
             map.addLayer({ id: "hits-line", type: "line", source: "hits", paint: { "line-color": "#BD0026", "line-width": 2 } });
-            map.addLayer({ id: "hits-point", type: "circle", source: "hits", filter: ["==", "$type", "Point"], paint: { "circle-color": "#E31A1C", "circle-radius": 5 } });
-            map.on("click", "hits-fill", (e) => {
+            map.addLayer({ id: "markers", type: "circle", source: "markers", paint: { "circle-color": "#E31A1C", "circle-radius": 7, "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 } });
+            const popup = (e) => {
                 const p = e.features[0].properties;
                 new maplibregl.Popup().setLngLat(e.lngLat)
-                    .setHTML(`${escapeHtml(p.name || "(no name)")}<br>${escapeHtml(p.class || "")} ${p.height ? `${escapeHtml(String(p.height))} m` : ""}`)
+                    .setHTML(`${escapeHtml(p.name || "(no name)")}<br>${escapeHtml(p.class || "")} ${p.height ? `${escapeHtml(Number(p.height).toFixed(1))} m` : ""}`)
                     .addTo(map);
-            });
+            };
+            map.on("click", "hits-fill", popup);
+            map.on("click", "markers", popup);
+            map.on("mouseenter", "markers", () => { map.getCanvas().style.cursor = "pointer"; });
+            map.on("mouseleave", "markers", () => { map.getCanvas().style.cursor = ""; });
             document.getElementById("form").addEventListener("submit", (e) => { e.preventDefault(); search(); });
             const fields = { name: "name", class: "class", height: "height" };
             const setFields = (v) => {
@@ -185,6 +204,7 @@
             document.getElementById("clear").addEventListener("click", () => {
                 setFields({});
                 map.getSource("hits").setData({ type: "FeatureCollection", features: [] });
+                map.getSource("markers").setData({ type: "FeatureCollection", features: [] });
                 status.textContent = "";
             });
             for (const b of document.querySelectorAll("#examples button")) {
