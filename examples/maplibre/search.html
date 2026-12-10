@@ -13,9 +13,13 @@
 
     <style>
         #map { height: 480px; }
-        #form { margin: 8px 0; }
-        #form label { margin-right: 12px; }
-        #status { margin: 4px 0; font-style: italic; }
+        #form { margin: 8px 0; display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+        #form label { display: flex; flex-direction: column; font-weight: bold; font-size: 0.9em; }
+        #form label small { font-weight: normal; color: #555; }
+        #form input, #form select { padding: 4px; min-width: 10em; }
+        #examples { margin: 4px 0; }
+        #examples button { margin-right: 6px; }
+        #status { margin: 4px 0; min-height: 1.4em; }
     </style>
 </head>
 <body>
@@ -39,23 +43,51 @@
         <li><a href="/examples/maplibre/largezst.html">Seekable Zstandard</a></li>
     </ul>
 
+    <p>
+        Search the buildings by attribute. Fill in one or more fields; a building must match all of
+        them. Fields left empty are ignored.
+    </p>
     <form id="form">
-        <label>Name contains <input id="name" value="slot" /></label>
-        <label>Class
-            <select id="class">
-                <option value="">any</option>
-                <option>residential</option>
-                <option>commercial</option>
-                <option>industrial</option>
-                <option>agricultural</option>
-                <option>religious</option>
-                <option>education</option>
-                <option>service</option>
-            </select>
+        <label>Name contains
+            <input id="name" value="slot" placeholder="e.g. slot, kirke, skole" />
+            <small>Part of the name, ignoring case</small>
         </label>
-        <label>Min height (m) <input id="height" type="number" min="0" style="width:4em" /></label>
+        <label>Building type
+            <select id="class">
+                <option value="">Any</option>
+                <option>house</option>
+                <option>detached</option>
+                <option>apartments</option>
+                <option>garage</option>
+                <option>industrial</option>
+                <option>retail</option>
+                <option>commercial</option>
+                <option>office</option>
+                <option>church</option>
+                <option>school</option>
+                <option>kindergarten</option>
+                <option>university</option>
+                <option>hospital</option>
+                <option>hotel</option>
+                <option>warehouse</option>
+                <option>barn</option>
+            </select>
+            <small>Only some buildings have a type</small>
+        </label>
+        <label>At least this tall (m)
+            <input id="height" type="number" min="0" placeholder="e.g. 50" />
+            <small>Only some buildings have a height</small>
+        </label>
         <button type="submit">Search</button>
+        <button type="button" id="clear">Clear</button>
     </form>
+    <div id="examples">
+        Try:
+        <button type="button" data-name="slot">Castles (name: slot)</button>
+        <button type="button" data-name="kirke">Churches (name: kirke)</button>
+        <button type="button" data-class="hospital">Hospitals</button>
+        <button type="button" data-height="60">Tall buildings (60 m+)</button>
+    </div>
     <div id="status"></div>
     <div id="map"></div>
     <script>
@@ -63,7 +95,19 @@
         const url = "https://flatgeobuf.septima.dk/overture-buildings-dk.fgb";
         const map = new maplibregl.Map({
             container: "map",
-            style: "https://demotiles.maplibre.org/style.json",
+            style: {
+                version: 8,
+                sources: {
+                    osm: {
+                        type: "raster",
+                        tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+                        tileSize: 256,
+                        maxzoom: 19,
+                        attribution: "&copy; <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap</a> contributors",
+                    },
+                },
+                layers: [{ id: "osm", type: "raster", source: "osm" }],
+            },
             center: [10.5, 56],
             zoom: 5,
         });
@@ -86,7 +130,7 @@
             if (cls) where.class = { eq: cls };
             if (height !== "") where.height = { gte: Number(height) };
             if (Object.keys(where).length === 0) {
-                status.textContent = "Enter at least one condition.";
+                status.textContent = "Enter at least one condition, or pick one of the examples.";
                 return;
             }
 
@@ -103,8 +147,9 @@
                 return;
             }
             const ms = Math.round(performance.now() - t0);
-            status.textContent = `${fc.features.length}${truncated ? "+" : ""} buildings in ${ms} ms`
-                + (truncated ? " (limited to the first 100 matches)" : "");
+            status.textContent = fc.features.length === 0
+                ? "No buildings match. Try fewer or broader conditions."
+                : `${fc.features.length}${truncated ? "+" : ""} buildings in ${ms} ms${truncated ? " (showing the first 100 matches; narrow the search to see others)" : ""}`;
             map.getSource("hits").setData(fc);
 
             if (fc.features.length > 0) {
@@ -133,6 +178,21 @@
                     .addTo(map);
             });
             document.getElementById("form").addEventListener("submit", (e) => { e.preventDefault(); search(); });
+            const fields = { name: "name", class: "class", height: "height" };
+            const setFields = (v) => {
+                for (const [key, id] of Object.entries(fields)) document.getElementById(id).value = v[key] ?? "";
+            };
+            document.getElementById("clear").addEventListener("click", () => {
+                setFields({});
+                map.getSource("hits").setData({ type: "FeatureCollection", features: [] });
+                status.textContent = "";
+            });
+            for (const b of document.querySelectorAll("#examples button")) {
+                b.addEventListener("click", () => {
+                    setFields(b.dataset);
+                    search();
+                });
+            }
             search();
         });
     });
