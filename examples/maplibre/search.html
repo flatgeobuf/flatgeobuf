@@ -109,8 +109,14 @@
 
             if (fc.features.length > 0) {
                 const b = new maplibregl.LngLatBounds();
-                const extend = (c) => Array.isArray(c[0]) ? c.forEach(extend) : b.extend(c);
-                fc.features.forEach((f) => extend(f.geometry.coordinates));
+                const extend = (c) => {
+                    if (Array.isArray(c[0])) {
+                        for (const x of c) extend(x);
+                    } else {
+                        b.extend(c);
+                    }
+                };
+                for (const f of fc.features) extend(f.geometry.coordinates);
                 map.fitBounds(b, { padding: 40, maxZoom: 17 });
             }
         }
@@ -123,7 +129,7 @@
             map.on("click", "hits-fill", (e) => {
                 const p = e.features[0].properties;
                 new maplibregl.Popup().setLngLat(e.lngLat)
-                    .setHTML(`${escapeHtml(p.name || "(no name)")}<br>${escapeHtml(p.class || "")} ${p.height ? escapeHtml(String(p.height)) + " m" : ""}`)
+                    .setHTML(`${escapeHtml(p.name || "(no name)")}<br>${escapeHtml(p.class || "")} ${p.height ? `${escapeHtml(String(p.height))} m` : ""}`)
                     .addTo(map);
             });
             document.getElementById("form").addEventListener("submit", (e) => { e.preventDefault(); search(); });
