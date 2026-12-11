@@ -12,7 +12,7 @@ import type { TileCoord } from 'ol/tilecoord.js';
 import type VectorTile from 'ol/VectorTile.js';
 import type { DeserializeContext, DeserializeOptions } from './generic/deserialize';
 import type { IFeature } from './generic/feature.js';
-import { serialize as genericSerialize } from './generic/featurecollection.js';
+import { serialize as genericSerialize, type SerializeOptions } from './generic/featurecollection.js';
 import { deserialize as genericDeserialize } from './generic.js';
 import { getFromFeatureFn } from './ol/feature.js';
 import type { Rect } from './packedrtree.js';
@@ -21,9 +21,8 @@ import type { Rect } from './packedrtree.js';
  * Serialize OpenLayers Features to FlatGeobuf
  * @param features Features to serialize
  */
-export function serialize(features: Feature[]): Uint8Array {
-    const bytes = genericSerialize(features as IFeature[]);
-    return bytes;
+export function serialize(features: Feature[], options?: SerializeOptions): Uint8Array {
+    return genericSerialize(features as IFeature[], options);
 }
 
 export interface OlDeserializeOptions extends DeserializeOptions {
@@ -143,3 +142,5 @@ export function createTileLoadFunction(source: VectorTileSource, url: string, op
     };
     return tileLoadFunction;
 }
+
+export type { SerializeOptions } from './generic/featurecollection.js';

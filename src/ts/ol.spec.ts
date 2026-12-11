@@ -31,6 +31,14 @@ function makeFeatureCollectionFromArray(wkts: string[] /*, properties?: any*/): 
 }
 
 describe('ol module', () => {
+    it('filters features written with a spatial index on a zero-width extent', async () => {
+        const features = makeFeatureCollectionFromArray(['POINT Z(5 0 99)', 'POINT Z(5 10 -5)', 'POINT Z(5 20 0)']);
+        const bytes = serialize(features, { spatialIndex: true });
+        const matches = await takeAsync(deserialize(bytes, { rect: { minX: 5, minY: 10, maxX: 5, maxY: 10 } }));
+        expect(matches).toHaveLength(1);
+        expect((matches[0].getGeometry() as Point).getCoordinates()).toEqual([5, 10, -5]);
+    });
+
     describe('Geometry roundtrips', () => {
         it('Point', async () => {
             const expected = makeFeatureCollection('POINT(1.2 -2.1)');

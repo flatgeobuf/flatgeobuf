@@ -5,9 +5,9 @@ import type { IFeature } from './feature.js';
 
 function featureGeomType(feature: IFeature | IGeoJsonFeature): GeometryType {
     if (feature.getGeometry) {
-        return toGeometryType(feature.getGeometry().getType());
+        return toGeometryType(feature.getGeometry()?.getType());
     }
-    return toGeometryType((feature as IGeoJsonFeature).geometry.type);
+    return toGeometryType((feature as IGeoJsonFeature).geometry?.type);
 }
 
 export function inferGeometryType(features: (IFeature | IGeoJsonFeature)[]): GeometryType {
@@ -25,8 +25,5 @@ export function inferGeometryType(features: (IFeature | IGeoJsonFeature)[]): Geo
             geometryType = GeometryType.Unknown;
         }
     }
-    if (geometryType === undefined) {
-        throw new Error('Could not infer geometry type for collection of features.');
-    }
-    return geometryType;
+    return geometryType ?? GeometryType.Unknown;
 }

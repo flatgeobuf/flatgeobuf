@@ -65,6 +65,75 @@ function makeFeatureCollectionFromArray(
 }
 
 describe('geojson module', () => {
+    it('writes an indexed collection that can be filtered by bounding box', async () => {
+        const collection = makeFeatureCollectionFromArray(
+            Array.from({ length: 289 }, (_, i) => `POINT(${i % 17} ${Math.floor(i / 17)})`),
+        );
+        collection.features.forEach((f, i) => {
+            f.properties = { value: i };
+        });
+        const bytes = serialize(collection, { spatialIndex: true, crsCode: 4326 });
+        let header: HeaderMeta | undefined;
+        const all = await takeAsync(
+            deserialize(bytes, {
+                headerMetaFn: (h) => {
+                    header = h;
+                },
+            }),
+        );
+        expect(all).toHaveLength(289);
+        expect(all[0].properties?.value).toBe(16);
+        expect(all[288].properties?.value).toBe(0);
+        expect(header?.indexNodeSize).toBe(16);
+        expect(header?.crs?.code).toBe(4326);
+        expect(Array.from(header?.envelope ?? [])).toEqual([0, 0, 16, 16]);
+        const rect = { minX: 15, minY: 15, maxX: 16, maxY: 16 };
+        const hits = await takeAsync(deserialize(bytes, { rect }));
+        expect(hits.map((f) => f.properties?.value).sort()).toEqual([270, 271, 287, 288]);
+        expect(collection.features[0].properties?.value).toBe(0);
+    });
+
+    it('indexes the full extent of nested parts and a single-feature tree', async () => {
+        const collection = makeFeatureCollection('MULTIPOLYGON (((0 0, 1 0, 0 1, 0 0)), ((8 8, 9 8, 8 9, 8 8)))');
+        collection.features[0].geometry = {
+            type: 'GeometryCollection',
+            geometries: [{ type: 'GeometryCollection', geometries: [collection.features[0].geometry] }],
+        };
+        const bytes = serialize(collection, { spatialIndex: true });
+        const inside = { minX: 9, maxX: 9, minY: 8, maxY: 8 };
+        const outside = { minX: 10, maxX: 10, minY: 8, maxY: 8 };
+        expect(await takeAsync(deserialize(bytes, { rect: inside }))).toEqual(collection.features);
+        expect(await takeAsync(deserialize(bytes, { rect: outside }))).toEqual([]);
+    });
+
+    it('keeps numeric CRS calls compatible and handles an empty collection', async () => {
+        const collection = makeFeatureCollection('POINT(1 1)');
+        expect(serialize(collection, 4326)).toEqual(serialize(collection, { crsCode: 4326 }));
+        expect(serialize(collection)).toEqual(serialize(collection, { spatialIndex: false }));
+        collection.features = [];
+        const empty = serialize(collection, { spatialIndex: true });
+        let header: HeaderMeta | undefined;
+        expect(
+            await takeAsync(
+                deserialize(empty, {
+                    headerMetaFn: (h) => {
+                        header = h;
+                    },
+                }),
+            ),
+        ).toEqual([]);
+        expect(header?.indexNodeSize).toBe(0);
+        expect(header?.envelope).toBeNull();
+    });
+
+    it('rejects geometry without a finite extent when indexing', () => {
+        const collection = makeFeatureCollection('POINT(1 1)');
+        collection.features[0].geometry = { type: 'LineString', coordinates: [] };
+        expect(() => serialize(collection, { spatialIndex: true })).toThrow('finite XY extent');
+        collection.features[0].geometry = { type: 'Point', coordinates: [1, Number.NaN] };
+        expect(() => serialize(collection, { spatialIndex: true })).toThrow('finite XY extent');
+    });
+
     describe('Geometry roundtrips', () => {
         it('Point', async () => {
             const expected = makeFeatureCollection('POINT(1.2 -2.1)');
