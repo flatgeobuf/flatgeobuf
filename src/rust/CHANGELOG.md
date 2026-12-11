@@ -1,12 +1,23 @@
 # Changelog
 
-## [Unreleased]
+## [7.1.1] - 2026-12-11
 
 - [rust] `FgbWriter::add_feature` and `add_feature_geom` now return an error, and do not add the
   feature, when its properties refer to a column that was not declared with `add_column`. Before,
   the properties were written without a column and the file could not be read back (reading its
   properties failed with "geometry format"). Code that declares its columns is not affected. The
   documentation examples now declare their columns. (#216)
+- [rust] Fix `GeometryCollection` members that are `Polygon`, `MultiPoint`, `MultiLineString` or
+  `MultiPolygon` being written corrupted: parts were split or lost, and a `MultiPolygon` member made
+  the file unreadable. Features outside collections are written as before. Files written by earlier
+  versions with such collections are still corrupted and need to be written again. (#557)
+- [rust] The R-tree searches (`select_bbox`, `select_bbox_seq` and the HTTP reader) check the child
+  offset of each index node they follow. A wrong offset in an otherwise sound file now gives an
+  `Error::IO` with `InvalidData`, where it caused a panic or wrong results. Valid files are not
+  affected. (#554)
+- [rust] An HTTP server that answers `416 Range Not Satisfiable` to a prefetch past the end of a
+  small file no longer breaks reading: the request is repeated once for just the bytes that are
+  needed. (#338, #549)
 
 ## [7.1.0] - 2026-12-08
 
