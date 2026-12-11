@@ -30,6 +30,8 @@ pub struct FeatureWriter<'a> {
     // Convert single to multi geometries, if declared as multi type or Unknown
     promote_to_multi: bool,
     parts: Vec<flatbuffers::WIPOffset<Geometry<'a>>>,
+    // Index in `parts` where the polygons of a MultiPolygon member of a collection start
+    multipolygon_start: Option<usize>,
     geom_state: GeomState,
     properties: Vec<u8>,
     fbb: flatbuffers::FlatBufferBuilder<'a>,
@@ -88,6 +90,7 @@ impl<'a> FeatureWriter<'a> {
             detect_type,
             promote_to_multi,
             parts: Vec::new(),
+            multipolygon_start: None,
             geom_state: GeomState::Normal,
             properties: Vec::new(),
             fbb: flatbuffers::FlatBufferBuilder::new(),
@@ -290,6 +293,12 @@ impl GeomProcessor for FeatureWriter<'_> {
         self.reset_bbox();
         Ok(())
     }
+    fn multipoint_end(&mut self, _idx: usize) -> Result<()> {
+        if self.geom_state == GeomState::GeometryCollection {
+            self.finish_part();
+        }
+        Ok(())
+    }
     fn linestring_begin(&mut self, tagged: bool, size: usize, _idx: usize) -> Result<()> {
         if tagged {
             self.set_type(GeometryType::LineString)?;
@@ -302,7 +311,9 @@ impl GeomProcessor for FeatureWriter<'_> {
         if !tagged || self.geom_state == GeomState::ForceMulti {
             self.ends.push(self.xy.len() as u32 / 2);
         }
-        if self.geom_state == GeomState::GeometryCollection {
+        // Only a tagged linestring is a member of a collection. An untagged one is a ring or a
+        // part of a multi geometry, which finishes the part itself.
+        if tagged && self.geom_state == GeomState::GeometryCollection {
             self.finish_part();
         }
         if tagged && self.geom_state == GeomState::ForceMulti {
@@ -313,6 +324,12 @@ impl GeomProcessor for FeatureWriter<'_> {
     fn multilinestring_begin(&mut self, _size: usize, _idx: usize) -> Result<()> {
         self.set_type(GeometryType::MultiLineString)?;
         self.reset_bbox();
+        Ok(())
+    }
+    fn multilinestring_end(&mut self, _idx: usize) -> Result<()> {
+        if self.geom_state == GeomState::GeometryCollection {
+            self.finish_part();
+        }
         Ok(())
     }
     fn polygon_begin(&mut self, tagged: bool, size: usize, _idx: usize) -> Result<()> {
@@ -338,6 +355,28 @@ impl GeomProcessor for FeatureWriter<'_> {
     fn multipolygon_begin(&mut self, _size: usize, _idx: usize) -> Result<()> {
         self.set_type(GeometryType::MultiPolygon)?;
         self.reset_bbox();
+        if self.geom_state == GeomState::GeometryCollection {
+            // The polygons become the parts of one MultiPolygon member of the collection
+            self.multipolygon_start = Some(self.parts.len());
+            self.type_ = GeometryType::Polygon;
+        }
+        Ok(())
+    }
+    fn multipolygon_end(&mut self, _idx: usize) -> Result<()> {
+        if self.geom_state == GeomState::GeometryCollection
+            && let Some(start) = self.multipolygon_start.take()
+        {
+            let polygons = self.fbb.create_vector_from_iter(self.parts.drain(start..));
+            let g = Geometry::create(
+                &mut self.fbb,
+                &GeometryArgs {
+                    type_: GeometryType::MultiPolygon,
+                    parts: Some(polygons),
+                    ..Default::default()
+                },
+            );
+            self.parts.push(g);
+        }
         Ok(())
     }
     fn geometrycollection_begin(&mut self, _size: usize, _idx: usize) -> Result<()> {
@@ -748,6 +787,41 @@ mod test {
             r#"{"type": "Feature", "properties": {"fid": 0, "name": "Collection"}, "geometry": {"type": "GeometryCollection", "geometries": [{"type": "Point", "coordinates": [100.1,0.1]},{"type": "LineString", "coordinates": [[101.1,0.1],[102.1,1.1]]}]}}"#
         );
 
+        Ok(())
+    }
+
+    fn wkt_roundtrip(wkt: &str) -> Result<String> {
+        use geozero::GeozeroGeometry;
+        use geozero::wkt::{Wkt, WktWriter};
+        let mut fgb_writer = FeatureWriter::new(GeometryType::GeometryCollection, false, false);
+        Wkt(wkt).process_geom(&mut fgb_writer)?;
+        let f = FgbFeature {
+            header_buf: header(GeometryType::GeometryCollection),
+            feature_buf: fgb_writer.finish_to_feature(),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        f.geometry().unwrap().process(
+            &mut WktWriter::new(&mut out),
+            GeometryType::GeometryCollection,
+        )?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn collection_members_roundtrip() -> Result<()> {
+        // Members of every type must survive a collection round trip, issue #557
+        for wkt in [
+            "GEOMETRYCOLLECTION(POINT(1 1),LINESTRING(0 0,2 2))",
+            "GEOMETRYCOLLECTION(POLYGON((0 0,1 0,1 1,0 0)))",
+            "GEOMETRYCOLLECTION(POLYGON((0 0,4 0,4 4,0 0),(1 1,2 1,2 2,1 1)),POINT(9 9))",
+            "GEOMETRYCOLLECTION(MULTIPOINT(2 2,3 3),POINT(1 1))",
+            "GEOMETRYCOLLECTION(MULTILINESTRING((0 0,1 1),(2 2,3 3)),POINT(5 5))",
+            "GEOMETRYCOLLECTION(MULTIPOLYGON(((0 0,1 0,1 1,0 0)),((5 5,6 5,6 6,5 5))),POINT(9 9))",
+            "GEOMETRYCOLLECTION(MULTIPOLYGON(((0 0,4 0,4 4,0 0),(1 1,2 1,2 2,1 1)),((5 5,6 5,6 6,5 5))))",
+            "GEOMETRYCOLLECTION(POINT(1 1),MULTIPOINT(2 2,3 3),LINESTRING(0 0,2 2),POLYGON((0 0,1 0,1 1,0 0)))",
+        ] {
+            assert_eq!(wkt_roundtrip(wkt)?, wkt, "round trip of {wkt}");
+        }
         Ok(())
     }
 
