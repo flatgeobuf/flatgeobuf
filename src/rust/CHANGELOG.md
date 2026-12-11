@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+- [rust] `FgbWriter::add_feature` and `add_feature_geom` now return an error, and do not add the
+  feature, when its properties refer to a column that was not declared with `add_column`. Before,
+  the properties were written without a column and the file could not be read back (reading its
+  properties failed with "geometry format"). Code that declares its columns is not affected. The
+  documentation examples now declare their columns. (#216)
+
 ## [7.1.0] - 2026-12-08
 
 - [rust] Experimental attribute index sidecar behind the new `index-sidecar` feature, see

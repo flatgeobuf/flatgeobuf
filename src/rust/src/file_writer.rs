@@ -230,6 +230,22 @@ impl<'a> FgbWriter<'a> {
         self.columns.push(Column::create(&mut self.fbb, &col));
     }
 
+    /// Refuse a feature whose properties use a column that was not declared, instead of writing a
+    /// file whose header does not match its features. The feature is dropped.
+    fn check_columns_declared(&mut self) -> std::result::Result<(), String> {
+        let used = self.feat_writer.columns_used();
+        let declared = self.columns.len();
+        if used > declared {
+            self.feat_writer.discard_feature();
+            return Err(format!(
+                "feature has a property for column {} but only {declared} column(s) are declared; \
+                 declare columns with `add_column` before adding features",
+                used - 1
+            ));
+        }
+        Ok(())
+    }
+
     fn write_feature(&mut self) -> Result<()> {
         let mut node = self.feat_writer.bbox.clone();
         // Offset is index of feat_offsets before sorting
@@ -393,20 +409,31 @@ mod geozero_api {
         ///
         /// # Usage example:
         ///
+        /// The columns used by the properties must be declared with [`FgbWriter::add_column`]
+        /// first, otherwise the feature is not added and an error is returned.
+        ///
         /// ```
         /// # use flatgeobuf::*;
         /// use geozero::geojson::GeoJson;
         /// # let mut fgb = FgbWriter::create("", GeometryType::Point).unwrap();
+        /// fgb.add_column("fid", ColumnType::Long, |_, _| {});
+        /// fgb.add_column("name", ColumnType::String, |_, _| {});
         /// let geojson = GeoJson(r#"{"type": "Feature", "properties": {"fid": 42, "name": "New Zealand"}, "geometry": {"type": "Point", "coordinates": [1, 1]}}"#);
-        /// fgb.add_feature(geojson).ok();
+        /// fgb.add_feature(geojson).unwrap();
         /// ```
         pub fn add_feature(&mut self, mut feature: impl GeozeroDatasource) -> Result<()> {
             feature.process(&mut self.feat_writer)?;
+            self.check_columns_declared()
+                .map_err(GeozeroError::Feature)?;
             self.write_feature()
                 .map_err(|e| GeozeroError::Feature(e.to_string()))
         }
 
         /// Add a new feature from a `GeozeroGeometry`.
+        ///
+        /// The properties are set by the closure, by the index of their column. The columns must be
+        /// declared with [`FgbWriter::add_column`] first, otherwise the feature is not added and an
+        /// error is returned.
         ///
         /// # Usage example:
         ///
@@ -415,13 +442,15 @@ mod geozero_api {
         /// use geozero::geojson::GeoJson;
         /// use geozero::{ColumnValue, PropertyProcessor};
         /// # let mut fgb = FgbWriter::create("", GeometryType::Point).unwrap();
+        /// fgb.add_column("fid", ColumnType::Long, |_, _| {});
+        /// fgb.add_column("name", ColumnType::String, |_, _| {});
         /// let geom = GeoJson(r#"{"type": "Point", "coordinates": [1, 1]}"#);
         /// fgb.add_feature_geom(geom, |feat| {
         ///     feat.property(0, "fid", &ColumnValue::Long(43)).unwrap();
         ///     feat.property(1, "name", &ColumnValue::String("South Africa"))
         ///         .unwrap();
         /// })
-        /// .ok();
+        /// .unwrap();
         /// ```
         pub fn add_feature_geom<F>(&mut self, geom: impl GeozeroGeometry, cfgfn: F) -> Result<()>
         where
@@ -429,6 +458,8 @@ mod geozero_api {
         {
             geom.process_geom(&mut self.feat_writer)?;
             cfgfn(&mut self.feat_writer);
+            self.check_columns_declared()
+                .map_err(GeozeroError::Feature)?;
             self.write_feature()
                 .map_err(|e| GeozeroError::Feature(e.to_string()))
         }
@@ -436,6 +467,8 @@ mod geozero_api {
 
     impl FeatureProcessor for FgbWriter<'_> {
         fn feature_end(&mut self, _idx: u64) -> Result<()> {
+            self.check_columns_declared()
+                .map_err(GeozeroError::Feature)?;
             self.write_feature()
                 .map_err(|e| GeozeroError::Feature(e.to_string()))
         }

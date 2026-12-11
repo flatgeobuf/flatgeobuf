@@ -32,6 +32,8 @@ pub struct FeatureWriter<'a> {
     parts: Vec<flatbuffers::WIPOffset<Geometry<'a>>>,
     geom_state: GeomState,
     properties: Vec<u8>,
+    // Number of columns the properties of the current feature refer to (highest index + 1)
+    columns_used: usize,
     fbb: flatbuffers::FlatBufferBuilder<'a>,
     pub(crate) bbox: NodeItem,
 }
@@ -90,6 +92,7 @@ impl<'a> FeatureWriter<'a> {
             parts: Vec::new(),
             geom_state: GeomState::Normal,
             properties: Vec::new(),
+            columns_used: 0,
             fbb: flatbuffers::FlatBufferBuilder::new(),
             bbox: NodeItem::create(0),
         }
@@ -204,6 +207,25 @@ impl<'a> FeatureWriter<'a> {
         );
         self.parts.push(g);
     }
+    /// Number of columns the properties of the feature in progress refer to.
+    pub(crate) fn columns_used(&self) -> usize {
+        self.columns_used
+    }
+    /// Drop the feature in progress, so that the next one starts clean.
+    pub(crate) fn discard_feature(&mut self) {
+        self.ends.clear();
+        self.xy.clear();
+        self.z.clear();
+        self.m.clear();
+        self.t.clear();
+        self.tm.clear();
+        self.parts.clear();
+        self.properties.clear();
+        self.columns_used = 0;
+        self.geom_state = GeomState::Normal;
+        self.bbox = NodeItem::create(0);
+        self.fbb.reset();
+    }
     pub(crate) fn finish_to_feature(&mut self) -> Vec<u8> {
         let g = if self.parts.is_empty() {
             self.finish_part();
@@ -222,6 +244,7 @@ impl<'a> FeatureWriter<'a> {
         };
         let properties = Some(self.fbb.create_vector(&self.properties));
         self.properties.clear();
+        self.columns_used = 0;
         let f = Feature::create(
             &mut self.fbb,
             &FeatureArgs {
@@ -442,6 +465,7 @@ pub(crate) fn prop_type(colval: &ColumnValue) -> ColumnType {
 
 impl PropertyProcessor for FeatureWriter<'_> {
     fn property(&mut self, i: usize, _colname: &str, colval: &ColumnValue) -> Result<bool> {
+        self.columns_used = self.columns_used.max(i + 1);
         let ofs = self.properties.len();
         self.properties
             .resize(ofs + size_of::<u16>() + prop_size(colval), 0);

@@ -322,3 +322,90 @@ fn test_save_fgb_and_load() -> Result<()> {
 
     Ok(())
 }
+
+mod undeclared_columns {
+    use flatgeobuf::*;
+    use geozero::geojson::GeoJson;
+    use geozero::{ColumnValue, PropertyProcessor};
+    use std::io::Cursor;
+
+    const POINT: &str = r#"{"type": "Point", "coordinates": [1, 1]}"#;
+    const FEATURE: &str = r#"{"type": "Feature", "properties": {"fid": 42}, "geometry": {"type": "Point", "coordinates": [1, 1]}}"#;
+
+    fn read_back(fgb: FgbWriter) -> (usize, usize, Vec<i64>) {
+        let mut out = Vec::new();
+        fgb.write(&mut out).unwrap();
+        let mut cursor = Cursor::new(out);
+        let reader = FgbReader::open(&mut cursor).unwrap();
+        let columns = reader.header().columns().map_or(0, |c| c.len());
+        let mut features = 0;
+        let mut fids = Vec::new();
+        let mut iter = reader.select_all().unwrap();
+        while let Some(feature) = iter.next().unwrap() {
+            features += 1;
+            let props = feature.properties().unwrap();
+            if let Some(fid) = props.get("fid") {
+                fids.push(fid.parse().unwrap());
+            }
+        }
+        (columns, features, fids)
+    }
+
+    fn point_with_fid(fgb: &mut FgbWriter, fid: i64) -> geozero::error::Result<()> {
+        fgb.add_feature_geom(GeoJson(POINT), |f| {
+            f.property(0, "fid", &ColumnValue::Long(fid)).unwrap();
+        })
+    }
+
+    #[test]
+    fn a_property_without_a_column_is_an_error() {
+        let mut fgb = FgbWriter::create("t", GeometryType::Point).unwrap();
+        let err = point_with_fid(&mut fgb, 7).unwrap_err().to_string();
+        assert!(err.contains("add_column"), "{err}");
+        let err = fgb.add_feature(GeoJson(FEATURE)).unwrap_err().to_string();
+        assert!(err.contains("add_column"), "{err}");
+    }
+
+    #[test]
+    fn a_rejected_feature_is_dropped_and_the_writer_stays_usable() {
+        let mut fgb = FgbWriter::create("t", GeometryType::Point).unwrap();
+        assert!(point_with_fid(&mut fgb, 7).is_err());
+        fgb.add_column("fid", ColumnType::Long, |_, _| {});
+        point_with_fid(&mut fgb, 8).unwrap();
+        point_with_fid(&mut fgb, 9).unwrap();
+        // The first feature is not in the file, and the others have only their own data.
+        assert_eq!(read_back(fgb), (1, 2, vec![8, 9]));
+    }
+
+    #[test]
+    fn a_second_column_that_is_missing_is_an_error() {
+        let mut fgb = FgbWriter::create("t", GeometryType::Point).unwrap();
+        fgb.add_column("fid", ColumnType::Long, |_, _| {});
+        let r = fgb.add_feature_geom(GeoJson(POINT), |f| {
+            f.property(0, "fid", &ColumnValue::Long(1)).unwrap();
+            f.property(1, "name", &ColumnValue::String("x")).unwrap();
+        });
+        assert!(r.is_err());
+        // Only the feature that fits the declared columns is in the file.
+        point_with_fid(&mut fgb, 2).unwrap();
+        assert_eq!(read_back(fgb), (1, 1, vec![2]));
+    }
+
+    #[test]
+    fn declared_columns_and_features_without_properties_still_work() {
+        let mut fgb = FgbWriter::create("t", GeometryType::Point).unwrap();
+        fgb.add_column("fid", ColumnType::Long, |_, _| {});
+        fgb.add_feature(GeoJson(FEATURE)).unwrap();
+        fgb.add_feature_geom(GeoJson(POINT), |_| {}).unwrap();
+        point_with_fid(&mut fgb, 5).unwrap();
+        assert_eq!(read_back(fgb), (1, 3, vec![42, 5]));
+    }
+
+    #[test]
+    fn processing_into_the_writer_still_declares_columns_by_itself() {
+        use geozero::GeozeroDatasource;
+        let mut fgb = FgbWriter::create("t", GeometryType::Point).unwrap();
+        GeoJson(FEATURE).process(&mut fgb).unwrap();
+        assert_eq!(read_back(fgb), (1, 1, vec![42]));
+    }
+}
