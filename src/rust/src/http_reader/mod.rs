@@ -443,6 +443,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn small_file_with_strict_range_requests() {
+        let (fgb, _) = HttpFgbReader::mock_from_file("../../test/data/poly00.fgb")
+            .await
+            .unwrap();
+        let mut iter = fgb.select_bbox(-1e9, -1e9, 1e9, 1e9).await.unwrap();
+        let mut count = 0;
+        while iter.next().await.unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 10);
+    }
+
+    #[tokio::test]
     async fn fgb_max_request_size() {
         let (fgb, stats) = HttpFgbReader::mock_from_file("../../test/data/UScounties.fgb")
             .await

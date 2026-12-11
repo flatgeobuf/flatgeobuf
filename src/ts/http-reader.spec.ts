@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import sirv from 'sirv';
@@ -12,7 +13,18 @@ describe('http reader', () => {
 
     beforeAll(() => {
         const serve = sirv('.', { dev: true, single: false });
-        server = createServer((req, res) => serve(req, res));
+        const smallFileSize = statSync('test/data/mp_overlapping.fgb').size;
+        server = createServer((req, res) => {
+            if (req.url === '/strict.fgb') {
+                const end = Number(req.headers.range?.split('-')[1]);
+                if (end >= smallFileSize) {
+                    res.writeHead(416).end();
+                    return;
+                }
+                req.url = '/test/data/mp_overlapping.fgb';
+            }
+            serve(req, res);
+        });
         return new Promise<void>((resolve) => {
             server.listen(0, () => {
                 port = (server.address() as AddressInfo).port;
@@ -30,6 +42,17 @@ describe('http reader', () => {
         const header = await readMetadata(`http://localhost:${port}/test/data/${file}`);
         expect(header.featuresCount).toBe(10);
         expect(header.description?.length ?? 0).toBe(descriptionLength);
+    });
+
+    it('reads a small indexed file when the server rejects a range past EOF', async () => {
+        const url = `http://localhost:${port}/strict.fgb`;
+        expect((await readMetadata(url)).featuresCount).toBe(2);
+        const reader = await HttpReader.open(url, false);
+        const features = [];
+        for await (const feature of reader.selectBbox({ minX: -1e9, minY: -1e9, maxX: 1e9, maxY: 1e9 })) {
+            features.push(feature.id);
+        }
+        expect(features.sort()).toEqual([0, 1]);
     });
 
     it('prefetches the top of the index when the header needs a second request', async () => {
