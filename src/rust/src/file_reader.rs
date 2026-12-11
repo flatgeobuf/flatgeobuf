@@ -178,7 +178,7 @@ impl<R: Read + Seek> FgbReader<R> {
         let list = PackedRTree::stream_search(
             &mut self.reader,
             header.features_count() as usize,
-            PackedRTree::DEFAULT_NODE_SIZE,
+            header.index_node_size(),
             min_x,
             min_y,
             max_x,
@@ -582,6 +582,124 @@ impl<R: Read, S> FeatureIter<R, S> {
             (remaining, Some(remaining))
         } else {
             (0, None)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::packed_r_tree::{NodeItem, calc_extent};
+    use crate::{FgbWriter, FgbWriterOptions};
+    use std::io::Cursor;
+
+    /// A box over part of [`grid_points`], and the node sizes the files are indexed with.
+    pub(crate) const QUERY: [f64; 4] = [2.5, 3.5, 11.5, 9.5];
+    pub(crate) const NODE_SIZES: [u16; 5] = [2, 3, 8, 16, 64];
+
+    /// 300 points on a grid, in an order that is not the index's own.
+    pub(crate) fn grid_points() -> Vec<(f64, f64)> {
+        (0..300)
+            .map(|i| ((i * 7 % 20) as f64, (i / 20) as f64))
+            .collect()
+    }
+
+    /// The points of [`grid_points`] inside [`QUERY`], sorted.
+    pub(crate) fn expected_points() -> Vec<(f64, f64)> {
+        let [min_x, min_y, max_x, max_y] = QUERY;
+        let mut points = grid_points();
+        points.retain(|&(x, y)| x >= min_x && x <= max_x && y >= min_y && y <= max_y);
+        points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        points
+    }
+
+    pub(crate) fn point_of(feature: &FgbFeature) -> (f64, f64) {
+        let xy = feature.geometry().unwrap().xy().unwrap();
+        (xy.get(0), xy.get(1))
+    }
+
+    /// A file of `points`, a feature each, whose index has the given node size.
+    ///
+    /// `FgbWriter` writes indexes of the default node size only. So the file is written without
+    /// an index, the header's `index_node_size` (0 for no index) is set in place, and a tree
+    /// built over the features in the order they were written is put in front of them.
+    pub(crate) fn points_with_index_node_size(points: &[(f64, f64)], node_size: u16) -> Vec<u8> {
+        let options = FgbWriterOptions {
+            write_index: false,
+            ..Default::default()
+        };
+        let mut fgb =
+            FgbWriter::create_with_options("points", GeometryType::Point, options).expect("writer");
+        for &(x, y) in points {
+            let point: geo_types::Geometry<f64> = geo_types::Point::new(x, y).into();
+            fgb.add_feature_geom(point, |_| {}).expect("feature");
+        }
+        let mut bytes = Vec::new();
+        fgb.write(&mut bytes).expect("file");
+
+        let header_size = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let features_begin = 12 + header_size;
+        let header = size_prefixed_root_as_header(&bytes[8..features_begin]).expect("header");
+        let field = header._tab.vtable().get(Header::VT_INDEX_NODE_SIZE) as usize;
+        assert_ne!(field, 0, "a file without an index stores its node size, 0");
+        let node_size_at = 8 + header._tab.loc() + field;
+        bytes[node_size_at..node_size_at + 2].copy_from_slice(&node_size.to_le_bytes());
+
+        let mut nodes = Vec::with_capacity(points.len());
+        let mut offset = 0;
+        for &(x, y) in points {
+            let mut node = NodeItem::bounds(x, y, x, y);
+            node.offset = offset as u64;
+            nodes.push(node);
+            let size_at = features_begin + offset;
+            let size = u32::from_le_bytes(bytes[size_at..size_at + 4].try_into().unwrap());
+            offset += 4 + size as usize;
+        }
+        assert_eq!(features_begin + offset, bytes.len());
+
+        let extent = calc_extent(&nodes);
+        let tree = PackedRTree::build(nodes, &extent, node_size).expect("index");
+        let mut index = Vec::new();
+        tree.stream_write(&mut index).expect("index bytes");
+        bytes.splice(features_begin..features_begin, index);
+        bytes
+    }
+
+    // A file states the node size of its index in the header. `select_bbox` searched every index
+    // as if that were the default, 16, so in a file written with another node size it walked a
+    // tree that is not the one in the file.
+    #[test]
+    fn select_bbox_uses_the_node_size_of_the_header() {
+        let [min_x, min_y, max_x, max_y] = QUERY;
+        for node_size in NODE_SIZES {
+            let bytes = points_with_index_node_size(&grid_points(), node_size);
+
+            let fgb = FgbReader::open(Cursor::new(&bytes)).expect("header");
+            assert_eq!(fgb.header().index_node_size(), node_size);
+            let mut features = fgb
+                .select_bbox(min_x, min_y, max_x, max_y)
+                .unwrap_or_else(|e| panic!("node size {node_size}: {e}"));
+            let mut selected = Vec::new();
+            while let Some(feature) = features.next().expect("feature") {
+                selected.push(point_of(feature));
+            }
+            selected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            assert_eq!(selected, expected_points(), "node size {node_size}");
+
+            let fgb = FgbReader::open(Cursor::new(&bytes)).expect("header");
+            let mut features = fgb
+                .select_bbox_seq(min_x, min_y, max_x, max_y)
+                .unwrap_or_else(|e| panic!("node size {node_size}, sequential: {e}"));
+            let mut selected = Vec::new();
+            while let Some(feature) = features.next().expect("feature") {
+                selected.push(point_of(feature));
+            }
+            selected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            assert_eq!(
+                selected,
+                expected_points(),
+                "node size {node_size}, sequential"
+            );
         }
     }
 }

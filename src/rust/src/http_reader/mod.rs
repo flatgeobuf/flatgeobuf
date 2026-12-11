@@ -151,6 +151,7 @@ impl<T: AsyncHttpRangeClient> HttpFgbReader<T> {
             return Err(Error::NoIndex);
         }
         let count = header.features_count() as usize;
+        let index_node_size = header.index_node_size();
         let header_len = self.header_len();
 
         // request up to this many extra bytes if it means we can eliminate an extra request
@@ -160,7 +161,7 @@ impl<T: AsyncHttpRangeClient> HttpFgbReader<T> {
             &mut self.client,
             header_len,
             count,
-            PackedRTree::DEFAULT_NODE_SIZE,
+            index_node_size,
             min_x,
             min_y,
             max_x,
@@ -473,6 +474,44 @@ mod tests {
             // These numbers might change a little if the test data or logic changes, but they should be in the same ballpark.
             assert_eq!(stats.request_count, 5);
             assert_eq!(stats.bytes_requested, 2131152);
+        }
+    }
+
+    // As `select_bbox_uses_the_node_size_of_the_header` of the file reader: the index was
+    // searched with the default node size whatever the header said.
+    #[tokio::test]
+    async fn select_bbox_uses_the_node_size_of_the_header() {
+        use crate::file_reader::tests::{
+            NODE_SIZES, QUERY, expected_points, grid_points, point_of, points_with_index_node_size,
+        };
+
+        let [min_x, min_y, max_x, max_y] = QUERY;
+        for node_size in NODE_SIZES {
+            let name = format!("fgb-node-size-{node_size}-{}.fgb", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(
+                &path,
+                points_with_index_node_size(&grid_points(), node_size),
+            )
+            .expect("temporary file");
+
+            let (fgb, _stats) = HttpFgbReader::mock_from_file(path.to_str().unwrap())
+                .await
+                .expect("header");
+            let selected = async {
+                let mut features = fgb.select_bbox(min_x, min_y, max_x, max_y).await?;
+                let mut selected = Vec::new();
+                while let Some(feature) = features.next().await? {
+                    selected.push(point_of(feature));
+                }
+                crate::Result::Ok(selected)
+            }
+            .await;
+            std::fs::remove_file(&path).expect("temporary file");
+
+            let mut selected = selected.unwrap_or_else(|e| panic!("node size {node_size}: {e}"));
+            selected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            assert_eq!(selected, expected_points(), "node size {node_size}");
         }
     }
 }

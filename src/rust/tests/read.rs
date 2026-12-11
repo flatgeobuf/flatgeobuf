@@ -778,6 +778,52 @@ fn select_bbox_seekable_rejects_implausible_features_count() {
     assert!(r.is_err(), "select_bbox must Err, got {:?}", r.err());
 }
 
+// Regression for a file-controlled index node offset. A branch node of the spatial index
+// stores the index of its first child, and the searches used it as a node index unchecked.
+// Depending on the value, `select_bbox` and `select_bbox_seq` then panicked (an arithmetic
+// overflow in a debug build, "capacity overflow" or an index out of bounds in a release
+// build) or selected no features. Any value but the right one must be reported as an error.
+fn countries_with_index_root_offset(offset: u64) -> Vec<u8> {
+    let mut bytes = std::fs::read("../../test/data/countries.fgb").expect("test data");
+    let header_size = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    // The root is the first node of the index, and the offset is the last field of a node.
+    let root_offset = 12 + header_size + 32;
+    let stored = u64::from_le_bytes(bytes[root_offset..root_offset + 8].try_into().unwrap());
+    assert_eq!(stored, 1, "the root's children start at node 1");
+    bytes[root_offset..root_offset + 8].copy_from_slice(&offset.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn select_bbox_rejects_wrong_index_node_offset() {
+    for offset in [0, 2, 192, u64::MAX / 2, u64::MAX] {
+        let bytes = countries_with_index_root_offset(offset);
+        let mut reader = std::io::Cursor::new(&bytes);
+        let fgb = FgbReader::open(&mut reader).expect("header parses");
+        let r = fgb.select_bbox(8.8, 47.2, 9.5, 55.3);
+        assert!(
+            r.is_err(),
+            "select_bbox must Err for offset {offset}, got {:?}",
+            r.err()
+        );
+    }
+}
+
+#[test]
+fn select_bbox_seq_rejects_wrong_index_node_offset() {
+    for offset in [0, 2, 192, u64::MAX / 2, u64::MAX] {
+        let bytes = countries_with_index_root_offset(offset);
+        let mut reader = std::io::Cursor::new(&bytes);
+        let fgb = FgbReader::open(&mut reader).expect("header parses");
+        let r = fgb.select_bbox_seq(8.8, 47.2, 9.5, 55.3);
+        assert!(
+            r.is_err(),
+            "select_bbox_seq must Err for offset {offset}, got {:?}",
+            r.err()
+        );
+    }
+}
+
 // Regression for file-controlled geometry `ends`. The FlatBuffers verifier bounds each
 // vector on its own, but nothing ties `ends` to the length of `xy`, and the GeomProcessor
 // path indexed both without checking. A part end past the coordinate count, or an end
