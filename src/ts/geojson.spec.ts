@@ -503,6 +503,15 @@ describe('geojson module', () => {
             }
         });
 
+        it('Should parse countries fgb without geometries', async () => {
+            const buffer = readFileSync('./test/data/countries_nogeo.fgb');
+            const bytes = new Uint8Array(buffer);
+            const features = await takeAsync<IGeoJsonFeature>(deserialize(bytes));
+            expect(features.length).to.eq(179);
+            for (const f of features) expect(f.geometry).toBeNull();
+            expect(features[0].properties).toEqual({ id: 'ATA', name: 'Antarctica' });
+        });
+
         it('Should parse heterogeneous fgb produced from Rust impl', async () => {
             const buffer = readFileSync('./test/data/heterogeneous.fgb');
             const bytes = new Uint8Array(buffer);
