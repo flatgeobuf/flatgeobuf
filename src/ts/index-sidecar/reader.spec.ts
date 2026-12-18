@@ -59,15 +59,24 @@ describe('sidecars written by the Rust implementation', () => {
         expect(r.hasTrigram('name')).toBe(true);
     });
 
-    it('skips a composite index and uses the others', async () => {
-        // Written with `btree:name,id` beside `unique:id` and `trigram:name`: a reader that supports
-        // one column per index skips the one with two, as the spec requires.
+    it('reads a composite index written by the Rust writer, beside the single column ones', async () => {
+        // Written with `unique:id btree:name,id trigram:name`.
         const r = await SidecarReader.open(file('countries.composite.fgb.fgx'), countries.columns);
         expect(r.indexes).toEqual([
             { column: 'id', type: 'btree', unique: true },
+            { column: 'name', type: 'composite', unique: false, columns: ['name', 'id'] },
             { column: 'name', type: 'trigram', unique: false },
         ]);
+        // A composite index is not an index of its columns.
         expect(r.hasBtree('name')).toBe(false);
+        expect(r.hasComposite(['name', 'id'])).toBe(true);
+        expect(r.hasComposite(['id', 'name'])).toBe(false);
+        for (const f of countries.features) {
+            const name = f.properties.name as string;
+            expect(await r.compositeScan(['name', 'id'], [name, f.properties.id as string])).toEqual([f.offset]);
+            expect(await r.compositeScan(['name', 'id'], [name])).toEqual([f.offset]);
+        }
+        expect(await r.compositeScan(['name', 'id'], ['France', 'XXX'])).toEqual([]);
         for (const f of countries.features) {
             expect(await r.lookup('id', f.properties.id as string)).toEqual([f.offset]);
         }
@@ -158,6 +167,73 @@ describe('sidecars written by the Rust implementation', () => {
         expect(range).toEqual(
             sorted(offsetsWhere(us, (p) => (p.FIPS as string) >= '48000' && (p.FIPS as string) < '49000')),
         );
+    });
+
+    it('encodes the key of every column type as the Rust writer does', async () => {
+        // One composite index over all 13 types, written by the Rust encoder. Finding the feature
+        // through it with values given here means both sides make the same bytes for each type.
+        const data = file('alldatatypes.fgb');
+        const columns = ArrayReader.open(data).header.columns as ColumnMeta[];
+        const r = await SidecarReader.open(file('alldatatypes.composite.fgb.fgx'), columns);
+        const names = [
+            'byte',
+            'ubyte',
+            'bool',
+            'short',
+            'ushort',
+            'int',
+            'uint',
+            'long',
+            'ulong',
+            'float',
+            'double',
+            'string',
+            'datetime',
+        ];
+        expect(r.compositeIndexes()).toEqual([names]);
+        const values: (number | bigint | boolean | string)[] = [
+            -1,
+            255,
+            true,
+            -1,
+            65535,
+            -1,
+            4294967295,
+            -1n,
+            18446744073709551615n,
+            0,
+            0,
+            'X',
+            '2020-02-29T12:34:56Z',
+        ];
+        // Every prefix of the columns finds the feature, so every component is read in turn.
+        for (let n = 1; n <= names.length; n++) {
+            expect(await r.compositeScan(names, values.slice(0, n)), names[n - 1]).toEqual([0]);
+        }
+        // A different value in any one place does not.
+        const other: (number | bigint | boolean | string)[] = [
+            1,
+            254,
+            false,
+            1,
+            1,
+            1,
+            1,
+            1n,
+            1n,
+            1,
+            1,
+            'Y',
+            '2020-02-29T12:34:57Z',
+        ];
+        for (let k = 0; k < names.length; k++) {
+            const v = [...values];
+            v[k] = other[k];
+            expect(await r.compositeScan(names, v), names[k]).toEqual([]);
+        }
+        // A range on a column after equalities on the ones before it.
+        expect(await r.compositeScan(names, values.slice(0, 5), { gte: 65535 }, Number.POSITIVE_INFINITY)).toEqual([]);
+        expect(await r.compositeScan(names, values.slice(0, 4), { gte: 65535 }, Number.POSITIVE_INFINITY)).toEqual([0]);
     });
 
     it('reads every fixed width column type, with the values the Rust test file holds', async () => {
@@ -632,21 +708,36 @@ describe('compatibility', () => {
         expect(await r.lookup('name', 'a')).toEqual([5]);
     });
 
-    it('skips an index of several columns, as a reader of version 1 must, and uses the others', async () => {
-        // The same key bytes as a one column index, so a reader that looked only at the first column
-        // would answer from it. The composite one is the only index on its first column.
-        const composite = one({ column: 'name', extraColumns: ['n'], entries: [{ key: enc('zzz'), offsets: [99] }] });
+    it('keeps an index of several columns apart from the single column ones, and skips unusable ones', async () => {
+        // Not the key bytes of a one column index, so it is never mistaken for one. A composite index
+        // on a column is not an index of that column.
+        const composite = one({
+            column: 'name',
+            type: 'btree',
+            kind: { kind: 'composite' },
+            extraColumns: ['n'],
+            entries: [{ key: new Uint8Array([0x7a, 0, 1, 0x80, 0, 0, 1]), offsets: [99] }],
+        });
         const r = await SidecarReader.open(buildSidecar([composite]), cols);
-        expect(r.indexes).toEqual([]);
-        await expect(r.lookup('name', 'zzz')).rejects.toThrow(/no B-tree index on column "name"/);
-        // Next to a normal index on the same column the normal one is used.
+        expect(r.indexes).toEqual([{ column: 'name', type: 'composite', unique: false, columns: ['name', 'n'] }]);
+        await expect(r.lookup('name', 'zzz')).rejects.toThrow(/no B-tree index on column "name".*composite/);
+        expect(await r.compositeScan(['name', 'n'], ['z', 1])).toEqual([99]);
+        // Next to a normal index on the same column the normal one is used by lookup.
         const both = await SidecarReader.open(buildSidecar([composite, one()]), cols);
-        expect(both.indexes).toEqual([{ column: 'name', type: 'btree', unique: false }]);
+        expect(both.hasBtree('name')).toBe(true);
         expect(await both.lookup('name', 'a')).toEqual([5]);
         expect(await both.lookup('name', 'zzz')).toEqual([]);
-        // An index with no columns is skipped too.
-        const bytes = buildSidecar([one({ noColumns: true }), composite, one()]);
-        expect((await SidecarReader.open(bytes, cols)).indexes).toEqual([
+        // An index with no columns, one that names a column twice, one on a column the data file
+        // lacks and one on a type that has no B-tree are skipped.
+        const skipped = [
+            one({ noColumns: true }),
+            one({ extraColumns: ['name'], kind: { kind: 'composite' } }),
+            one({ extraColumns: ['missing'], kind: { kind: 'composite' } }),
+            one({ extraColumns: ['blob'], kind: { kind: 'composite' } }),
+            // A trigram index has one column.
+            one({ type: 'trigram', extraColumns: ['n'] }),
+        ];
+        expect((await SidecarReader.open(buildSidecar([...skipped, one()]), cols)).indexes).toEqual([
             { column: 'name', type: 'btree', unique: false },
         ]);
     });

@@ -644,9 +644,10 @@ struct Kept {
 /// [`RangeFeatureFetcher::get`].
 ///
 /// With a limit the features come in ascending offset order, and a cut result holds the first
-/// matches in that order, with one exception: if the only condition is a range, the index is read
-/// only as far as the smallest column values, and the result holds `limit` of the `limit + 1`
-/// matches with the smallest values, still in ascending offset order. Without a limit the
+/// matches in that order, with one exception: if the only condition is a range, or the conditions
+/// are all answered by one composite index, the index is read only as far as the smallest keys, and
+/// the result holds `limit` of the `limit + 1` matches with the smallest keys, still in ascending
+/// offset order. Without a limit the
 /// features come as they are read, which is ascending except for features that needed a second
 /// request.
 ///

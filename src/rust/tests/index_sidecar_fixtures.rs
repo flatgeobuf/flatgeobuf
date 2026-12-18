@@ -59,8 +59,15 @@ fn fixtures_match_the_writer() {
         "byte", "ubyte", "bool", "short", "ushort", "int", "uint", "long", "ulong", "float",
         "double", "string",
     ];
+    let mut all_with_datetime = all.to_vec();
+    all_with_datetime.push("datetime");
     let mut specs: Vec<IndexSpec> = all.iter().map(|c| IndexSpec::btree(c)).collect();
     specs.push(IndexSpec::trigram("string"));
     specs.push(IndexSpec::btree("datetime"));
     check("alldatatypes.fgb", &specs);
+    check_to(
+        "alldatatypes.fgb",
+        "alldatatypes.composite.fgb.fgx",
+        &[IndexSpec::composite_btree(&all_with_datetime)],
+    );
 }

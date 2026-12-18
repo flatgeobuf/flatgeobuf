@@ -89,6 +89,12 @@ for await (const feature of features) console.log(feature.properties);
   All conditions must hold. A condition that is not understood throws, it is never ignored.
 - `eq` and the bounds need a B-tree index on that column, `contains` a trigram index. The error
   for a missing index lists the indexes the sidecar has.
+- A composite index, a B-tree on several columns such as `btree:KOMMUNE,MATRIKEL`, answers `eq`
+  on its first columns and a range on the column after them, in one lookup instead of one per
+  column and an intersection. `where: { KOMMUNE: { eq: 101 }, MATRIKEL: { eq: '12a' } }` uses it,
+  and so does `KOMMUNE` alone. It is not an index of its columns: a query on `MATRIKEL` alone
+  needs an index of its own, and a column that you also query alone should keep a single column
+  index, which is cheaper for that query.
 - Values: numbers for integer and float columns (`bigint` for 64 bit values beyond 2^53),
   booleans, strings, and strings or `Date` for DateTime columns.
 - `contains` ignores case by Unicode simple case folding; pass `caseSensitive: true` to compare
@@ -111,6 +117,12 @@ const sidecar = await SidecarReader.open('https://example.com/parcels.fgb.fgx', 
 const offsets = await sidecar.lookup('PARCEL_ID', 2345);
 const inRange = await sidecar.range('AREA', { gte: 1000, lt: 5000 });
 const candidates = await sidecar.substring('NAME', 'wash'); // undefined if too short
+
+// A composite index on KOMMUNE, MATRIKEL: equality on the first columns, then a range.
+const cols = ['KOMMUNE', 'MATRIKEL'];
+const parcel = await sidecar.compositeScan(cols, [101, '12a']);
+const municipality = await sidecar.compositeScan(cols, [101]);
+const after = await sidecar.compositeScan(cols, [101], { gte: '12' });
 ```
 
 These return at most `limit + 1` offsets, 101 by default, so that a longer result tells you it
@@ -120,7 +132,7 @@ was cut short, and they read only that much of the index. The third argument is 
 Build a sidecar with the Rust example `index_sidecar_write`:
 
     cargo run --release --features index-sidecar --example index_sidecar_write -- \
-        parcels.fgb parcels.fgb.fgx unique:PARCEL_ID btree:AREA trigram:NAME
+        parcels.fgb parcels.fgb.fgx unique:PARCEL_ID btree:AREA trigram:NAME btree:KOMMUNE,MATRIKEL
 
 ### Testing the examples locally.
 

@@ -9,8 +9,9 @@
   column and an intersection; `SidecarReader::composite_scan` does the same without a data file.
   Single column indexes are unchanged, and `IndexSpec::column: String` became
   `columns: Vec<String>`. A reader that supports one column per index skips a composite index, as
-  the format requires. The TypeScript reader skips it too and does not use it yet. The
-  `index_sidecar_write` example takes `btree:A,B`. (#562)
+  the format requires. The `index_sidecar_write` example takes `btree:A,B`. The TypeScript package
+  reads composite indexes too: `where` uses them, and `SidecarReader.compositeScan` reads them
+  directly. (#562)
 
 ## [7.1.1] - 2026-12-11
 

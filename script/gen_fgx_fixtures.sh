@@ -13,3 +13,5 @@ $W $D/poly00.fgb $D/poly00.fgb.fgx btree:EAS_ID btree:AREA trigram:PRFEDEA
 $W $D/alldatatypes.fgb $D/alldatatypes.fgb.fgx btree:byte btree:ubyte btree:bool btree:short \
     btree:ushort btree:int btree:uint btree:long btree:ulong btree:float btree:double btree:string \
     trigram:string btree:datetime
+# One composite index over every column type, to compare the key encoding of each type.
+$W $D/alldatatypes.fgb $D/alldatatypes.composite.fgb.fgx btree:byte,ubyte,bool,short,ushort,int,uint,long,ulong,float,double,string,datetime
