@@ -59,6 +59,24 @@ describe('sidecars written by the Rust implementation', () => {
         expect(r.hasTrigram('name')).toBe(true);
     });
 
+    it('skips a composite index and uses the others', async () => {
+        // Written with `btree:name,id` beside `unique:id` and `trigram:name`: a reader that supports
+        // one column per index skips the one with two, as the spec requires.
+        const r = await SidecarReader.open(file('countries.composite.fgb.fgx'), countries.columns);
+        expect(r.indexes).toEqual([
+            { column: 'id', type: 'btree', unique: true },
+            { column: 'name', type: 'trigram', unique: false },
+        ]);
+        expect(r.hasBtree('name')).toBe(false);
+        for (const f of countries.features) {
+            expect(await r.lookup('id', f.properties.id as string)).toEqual([f.offset]);
+        }
+        const withAnd = countries.features.filter((f) => /and/i.test(f.properties.name as string));
+        expect(withAnd.length).toBeGreaterThan(0);
+        const found = sorted((await r.substring('name', 'and')) ?? []);
+        for (const f of withAnd) expect(found).toContain(f.offset);
+    });
+
     it('looks up values, finding every feature and nothing else', async () => {
         const r = await SidecarReader.open(file('countries.fgb.fgx'), countries.columns);
         for (const f of countries.features) {

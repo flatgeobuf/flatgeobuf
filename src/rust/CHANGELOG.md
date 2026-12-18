@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+- [rust] Experimental, `index-sidecar` feature: composite (multi column) B-tree indexes, see
+  section 8.1 of `doc/index-sidecar.md`. `IndexSpec::composite_btree(&["A", "B"])` and
+  `unique_composite_btree` build one tree over the combined values. `select` uses it for equality
+  conditions on the first `k` columns and a range on the next, in one lookup instead of one per
+  column and an intersection; `SidecarReader::composite_scan` does the same without a data file.
+  Single column indexes are unchanged, and `IndexSpec::column: String` became
+  `columns: Vec<String>`. A reader that supports one column per index skips a composite index, as
+  the format requires. The TypeScript reader skips it too and does not use it yet. The
+  `index_sidecar_write` example takes `btree:A,B`. (#562)
+
 ## [7.1.1] - 2026-12-11
 
 - [rust] `FgbWriter::add_feature` and `add_feature_geom` now return an error, and do not add the

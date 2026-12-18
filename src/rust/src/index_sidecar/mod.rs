@@ -29,6 +29,8 @@ pub fn sidecar_name(data_name: &str) -> String {
 }
 
 #[cfg(test)]
+mod composite_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod where_tests;

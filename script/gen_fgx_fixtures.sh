@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 W="cargo run -q --release --manifest-path src/rust/Cargo.toml --features index-sidecar --example index_sidecar_write --"
 D=test/data
 $W $D/countries.fgb $D/countries.fgb.fgx unique:id btree:name trigram:name
+# A composite index: readers that support one column skip it, which a TypeScript test checks.
+$W $D/countries.fgb $D/countries.composite.fgb.fgx unique:id btree:name,id trigram:name
 $W $D/UScounties.fgb $D/UScounties.fgb.fgx unique:FIPS btree:STATE trigram:NAME
 $W $D/poly00.fgb $D/poly00.fgb.fgx btree:EAS_ID btree:AREA trigram:PRFEDEA
 $W $D/alldatatypes.fgb $D/alldatatypes.fgb.fgx btree:byte btree:ubyte btree:bool btree:short \

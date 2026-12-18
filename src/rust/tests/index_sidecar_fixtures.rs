@@ -6,13 +6,17 @@ use flatgeobuf::index_sidecar::{IndexSpec, write_sidecar};
 use std::fs::File;
 
 fn check(name: &str, specs: &[IndexSpec]) {
+    check_to(name, &format!("{name}.fgx"), specs);
+}
+
+fn check_to(name: &str, sidecar: &str, specs: &[IndexSpec]) {
     let data = File::open(format!("../../test/data/{name}")).unwrap();
     let mut out = Vec::new();
     write_sidecar(data, specs, &mut out).unwrap();
-    let fixture = std::fs::read(format!("../../test/data/{name}.fgx")).unwrap();
+    let fixture = std::fs::read(format!("../../test/data/{sidecar}")).unwrap();
     assert!(
         out == fixture,
-        "test/data/{name}.fgx is out of date, run script/gen_fgx_fixtures.sh"
+        "test/data/{sidecar} is out of date, run script/gen_fgx_fixtures.sh"
     );
 }
 
@@ -23,6 +27,15 @@ fn fixtures_match_the_writer() {
         &[
             IndexSpec::unique_btree("id"),
             IndexSpec::btree("name"),
+            IndexSpec::trigram("name"),
+        ],
+    );
+    check_to(
+        "countries.fgb",
+        "countries.composite.fgb.fgx",
+        &[
+            IndexSpec::unique_btree("id"),
+            IndexSpec::composite_btree(&["name", "id"]),
             IndexSpec::trigram("name"),
         ],
     );

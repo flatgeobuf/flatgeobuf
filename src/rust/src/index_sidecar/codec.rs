@@ -60,6 +60,9 @@ pub(crate) enum KeyKind {
     Float64,
     Utf8,
     DateTime,
+    /// Key of an index on several columns: components in the byte comparable encoding of
+    /// [`composite_component`], compared as bytes.
+    Composite,
 }
 
 impl KeyKind {
@@ -90,7 +93,7 @@ impl KeyKind {
             KeyKind::Float32 => n == 4,
             KeyKind::Float64 => n == 8,
             KeyKind::DateTime => n == 12,
-            KeyKind::Utf8 => true,
+            KeyKind::Utf8 | KeyKind::Composite => true,
         }
     }
 }
@@ -144,7 +147,7 @@ pub(crate) fn cmp_keys(kind: KeyKind, a: &[u8], b: &[u8]) -> Ordering {
             let f = |k: &[u8]| f64::from_le_bytes([k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]]);
             cmp_f64(f(a), f(b))
         }
-        KeyKind::Utf8 => a.cmp(b),
+        KeyKind::Utf8 | KeyKind::Composite => a.cmp(b),
         KeyKind::DateTime => {
             (le_i64(&a[..8]), le_u64(&a[8..12])).cmp(&(le_i64(&b[..8]), le_u64(&b[8..12])))
         }
@@ -200,7 +203,102 @@ pub(crate) fn key_from_raw(kind: KeyKind, raw: &[u8]) -> Result<Vec<u8>> {
             let s = std::str::from_utf8(raw).map_err(|_| bad("DateTime value is not UTF-8"))?;
             Ok(parse_datetime(s)?.to_vec())
         }
+        KeyKind::Composite => fail("a composite key is built from the keys of its columns"),
     }
+}
+
+/// Append the byte comparable form of `key`, the key of a column of `kind` as built by
+/// [`key_from_raw`] or [`key_from_query`], to the key of a composite index (spec section 8).
+///
+/// Comparing the results as bytes orders the values the way [`cmp_keys`] orders the keys of
+/// `kind`, and a component is self delimiting, so a composite key is the concatenation of its
+/// components and a prefix of components is a prefix of bytes.
+pub(crate) fn composite_component(kind: KeyKind, key: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    match kind {
+        KeyKind::Bool => out.push(key[0]),
+        KeyKind::Unsigned(_) => out.extend(key.iter().rev()),
+        KeyKind::Signed(_) => {
+            let at = out.len();
+            out.extend(key.iter().rev());
+            out[at] ^= 0x80;
+        }
+        KeyKind::Float32 => {
+            let bits = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
+            let ordered = if bits >> 31 == 1 {
+                !bits
+            } else {
+                bits ^ (1 << 31)
+            };
+            out.extend(ordered.to_be_bytes());
+        }
+        KeyKind::Float64 => {
+            let bits = le_u64(key);
+            let ordered = if bits >> 63 == 1 {
+                !bits
+            } else {
+                bits ^ (1 << 63)
+            };
+            out.extend(ordered.to_be_bytes());
+        }
+        KeyKind::Utf8 => {
+            for &b in key {
+                out.push(b);
+                if b == 0 {
+                    out.push(0xFF);
+                }
+            }
+            out.extend([0, 1]);
+        }
+        KeyKind::DateTime => {
+            out.extend(((le_i64(&key[..8]) as u64) ^ (1 << 63)).to_be_bytes());
+            out.extend(le_u64(&key[8..12]).to_be_bytes()[4..].iter());
+        }
+        KeyKind::Composite => return fail("a composite key cannot be a component"),
+    }
+    Ok(())
+}
+
+/// The smallest byte string that is greater than every string that starts with `prefix`, or
+/// `None` if there is none (`prefix` is empty or all `0xFF`).
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let end = prefix.iter().rposition(|&b| b != 0xFF)?;
+    let mut out = prefix[..=end].to_vec();
+    out[end] += 1;
+    Some(out)
+}
+
+/// A bound on key bytes.
+pub(crate) type ByteBound = std::ops::Bound<Vec<u8>>;
+
+/// Bounds on the keys of a composite index for the features whose first components equal
+/// `prefix` and, if `range` is given, whose next component is within it. `None` if no key can
+/// be within them.
+///
+/// A key stops at the first column without a value, so the key that is exactly `prefix` belongs
+/// to a feature without a value for the next column: it is in a prefix scan, and not in a range.
+pub(crate) fn composite_bounds(
+    prefix: &[u8],
+    range: Option<(&ByteBound, &ByteBound)>,
+) -> Option<(ByteBound, ByteBound)> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let with = |x: &[u8]| [prefix, x].concat();
+    let after = |x: &[u8]| prefix_successor(x).map_or(Unbounded, Excluded);
+    let Some((lower, upper)) = range else {
+        return Some((Included(prefix.to_vec()), after(prefix)));
+    };
+    let lo = match lower {
+        // The smallest key that is longer than the prefix.
+        Unbounded => Included(with(&[0])),
+        Included(x) => Included(with(x)),
+        // Skip the keys that continue after the excluded value, too.
+        Excluded(x) => Included(prefix_successor(&with(x))?),
+    };
+    let hi = match upper {
+        Unbounded => after(prefix),
+        Included(x) => after(&with(x)),
+        Excluded(x) => Excluded(with(x)),
+    };
+    Some((lo, hi))
 }
 
 /// True if the key is within the bounds. The index and the check on a feature use this one test.
@@ -499,5 +597,203 @@ mod tests {
         assert_eq!(t, vec![b"aba".to_vec(), b"bab".to_vec()]);
         assert!(trigrams("ab").is_empty());
         assert_eq!(trigrams("äöü"), vec!["äöü".as_bytes().to_vec()]);
+    }
+}
+
+#[cfg(test)]
+mod composite_tests {
+    use super::*;
+    use std::ops::Bound;
+
+    fn comp(kind: KeyKind, key: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        composite_component(kind, key, &mut out).unwrap();
+        out
+    }
+
+    /// Byte order of the components is the order of `cmp_keys`, for values of each type.
+    #[test]
+    fn component_bytes_order_like_the_keys() {
+        let i64s = [i64::MIN, -300, -1, 0, 1, 255, 256, i64::MAX];
+        let keys: Vec<Vec<u8>> = i64s.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+        check(KeyKind::Signed(8), &keys);
+        let i16s: Vec<Vec<u8>> = [-32768i16, -1, 0, 1, 32767]
+            .iter()
+            .map(|v| v.to_le_bytes().to_vec())
+            .collect();
+        check(KeyKind::Signed(2), &i16s);
+        let u64s: Vec<Vec<u8>> = [0u64, 1, 255, 256, u64::MAX]
+            .iter()
+            .map(|v| v.to_le_bytes().to_vec())
+            .collect();
+        check(KeyKind::Unsigned(8), &u64s);
+        let f64s = [
+            f64::NEG_INFINITY,
+            -1e300,
+            -2.5,
+            -0.0,
+            0.0,
+            1e-300,
+            2.5,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let keys: Vec<Vec<u8>> = f64s
+            .iter()
+            .map(|v| key_from_raw(KeyKind::Float64, &v.to_le_bytes()).unwrap())
+            .collect();
+        check(KeyKind::Float64, &keys);
+        let f32s = [
+            f32::NEG_INFINITY,
+            -2.5,
+            0.0,
+            1e-30,
+            2.5,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let keys: Vec<Vec<u8>> = f32s
+            .iter()
+            .map(|v| key_from_raw(KeyKind::Float32, &v.to_le_bytes()).unwrap())
+            .collect();
+        check(KeyKind::Float32, &keys);
+        let dts = [
+            "1969-12-31T23:59:59.5Z",
+            "1970-01-01T00:00:00Z",
+            "1970-01-01T00:00:00.000000001Z",
+            "2020-01-01T00:00:00Z",
+            "2262-04-11T23:47:16Z",
+        ];
+        let keys: Vec<Vec<u8>> = dts
+            .iter()
+            .map(|s| parse_datetime(s).unwrap().to_vec())
+            .collect();
+        check(KeyKind::DateTime, &keys);
+        check(KeyKind::Bool, &[vec![0], vec![1]]);
+    }
+
+    fn check(kind: KeyKind, keys: &[Vec<u8>]) {
+        for a in keys {
+            for b in keys {
+                assert_eq!(
+                    comp(kind, a).cmp(&comp(kind, b)),
+                    cmp_keys(kind, a, b),
+                    "{kind:?} {a:?} {b:?}"
+                );
+            }
+        }
+    }
+
+    /// A string component is self delimiting and orders like the string, also with a zero byte,
+    /// and when it is followed by another component.
+    #[test]
+    fn string_components_are_self_delimiting() {
+        let words: [&[u8]; 8] = [b"", b"a", b"a\0", b"a\0b", b"a\x01", b"ab", b"b", b"\0"];
+        for a in words {
+            for b in words {
+                assert_eq!(
+                    comp(KeyKind::Utf8, a).cmp(&comp(KeyKind::Utf8, b)),
+                    a.cmp(b)
+                );
+                // With a following component, the order is still that of the first string.
+                for (x, y) in [(0u8, 255u8), (255, 0), (7, 7)] {
+                    let mut ka = comp(KeyKind::Utf8, a);
+                    ka.push(x);
+                    let mut kb = comp(KeyKind::Utf8, b);
+                    kb.push(y);
+                    if a != b {
+                        assert_eq!(ka.cmp(&kb), a.cmp(b), "{a:?} {b:?}");
+                    }
+                }
+                // No component is a prefix of another unless they are equal.
+                let (ca, cb) = (comp(KeyKind::Utf8, a), comp(KeyKind::Utf8, b));
+                assert!(a == b || !cb.starts_with(&ca));
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_successor_is_the_next_string_after_the_prefix() {
+        assert_eq!(prefix_successor(b"ab"), Some(b"ac".to_vec()));
+        assert_eq!(prefix_successor(&[1, 0xFF]), Some(vec![2]));
+        assert_eq!(prefix_successor(&[0xFF, 0xFF]), None);
+        assert_eq!(prefix_successor(&[]), None);
+    }
+
+    /// `composite_bounds` against a brute force over all short byte strings.
+    #[test]
+    fn bounds_select_the_keys_of_the_query() {
+        use Bound::{Excluded, Included, Unbounded};
+        // Keys: a one byte first component, and an optional one byte second component.
+        let vals = [0u8, 1, 2, 254, 255];
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for &a in &vals {
+            keys.push(vec![a]);
+            for &b in &vals {
+                keys.push(vec![a, b]);
+                // Keys that continue with a third component after the range column.
+                for &c in &[0u8, 255] {
+                    keys.push(vec![a, b, c]);
+                }
+            }
+        }
+        let inside = |k: &[u8], lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>| {
+            (match lo {
+                Unbounded => true,
+                Included(x) => k >= x.as_slice(),
+                Excluded(x) => k > x.as_slice(),
+            }) && (match hi {
+                Unbounded => true,
+                Included(x) => k <= x.as_slice(),
+                Excluded(x) => k < x.as_slice(),
+            })
+        };
+        let bounds: Vec<Bound<Vec<u8>>> = std::iter::once(Unbounded)
+            .chain(vals.iter().map(|&v| Included(vec![v])))
+            .chain(vals.iter().map(|&v| Excluded(vec![v])))
+            .collect();
+        for &a in &vals {
+            let prefix = vec![a];
+            // Equality on the first column only.
+            let (lo, hi) = composite_bounds(&prefix, None).unwrap();
+            for k in &keys {
+                assert_eq!(
+                    inside(k, &lo, &hi),
+                    k.first() == Some(&a),
+                    "prefix {a} key {k:?}"
+                );
+            }
+            // A range on the second column. Keys that end after the prefix have no value for it.
+            for l in &bounds {
+                for h in &bounds {
+                    let want = |k: &Vec<u8>| {
+                        k.len() >= 2
+                            && k[0] == a
+                            && match l {
+                                Unbounded => true,
+                                Included(x) => k[1] >= x[0],
+                                Excluded(x) => k[1] > x[0],
+                            }
+                            && match h {
+                                Unbounded => true,
+                                Included(x) => k[1] <= x[0],
+                                Excluded(x) => k[1] < x[0],
+                            }
+                    };
+                    match composite_bounds(&prefix, Some((l, h))) {
+                        None => assert!(keys.iter().all(|k| !want(k)), "{a} {l:?} {h:?}"),
+                        Some((lo, hi)) => {
+                            for k in &keys {
+                                assert_eq!(
+                                    inside(k, &lo, &hi),
+                                    want(k),
+                                    "prefix {a} range {l:?}..{h:?} key {k:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

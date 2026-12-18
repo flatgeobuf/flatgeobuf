@@ -1,5 +1,8 @@
 use super::MAGIC;
-use super::codec::{KeyKind, case_fold, cmp_keys, fail, key_from_raw, scan_properties, trigrams};
+use super::codec::{
+    KeyKind, case_fold, cmp_keys, composite_component, fail, key_from_raw, scan_properties,
+    trigrams,
+};
 use super::index_generated::{
     Directory, DirectoryArgs, Index, IndexArgs, IndexType, Normalization,
     finish_size_prefixed_directory_buffer,
@@ -22,37 +25,62 @@ pub enum IndexKind {
     Trigram,
 }
 
-/// An index to build: one column and a kind.
+/// An index to build: its columns and a kind. A trigram index has one column; a B-tree has one or
+/// more, and a B-tree on several columns is a composite index (spec section 8.1).
 #[derive(Clone, Debug)]
 pub struct IndexSpec {
-    pub column: String,
+    pub columns: Vec<String>,
     pub kind: IndexKind,
 }
 
 impl IndexSpec {
     pub fn btree(column: &str) -> Self {
         Self {
-            column: column.into(),
+            columns: vec![column.into()],
             kind: IndexKind::BTree { unique: false },
         }
     }
     pub fn unique_btree(column: &str) -> Self {
         Self {
-            column: column.into(),
+            columns: vec![column.into()],
             kind: IndexKind::BTree { unique: true },
         }
     }
     pub fn trigram(column: &str) -> Self {
         Self {
-            column: column.into(),
+            columns: vec![column.into()],
             kind: IndexKind::Trigram,
         }
+    }
+    /// A B-tree on several columns, in this order. It answers equality conditions on the first
+    /// `k` columns for any `k`, and a range on the column after them. One column is the same as
+    /// [`btree`](Self::btree).
+    pub fn composite_btree(columns: &[&str]) -> Self {
+        Self {
+            columns: columns.iter().map(|c| (*c).into()).collect(),
+            kind: IndexKind::BTree { unique: false },
+        }
+    }
+    /// Like [`composite_btree`](Self::composite_btree), and building fails if a combination of
+    /// values occurs twice. A feature that lacks a value for a later column has a shorter key
+    /// (see the spec), and counts as a combination of its own.
+    pub fn unique_composite_btree(columns: &[&str]) -> Self {
+        Self {
+            columns: columns.iter().map(|c| (*c).into()).collect(),
+            kind: IndexKind::BTree { unique: true },
+        }
+    }
+    fn name(&self) -> String {
+        self.columns.join(", ")
     }
 }
 
 struct Plan {
     spec: IndexSpec,
+    /// Header index of the column; of the first column for a composite index.
     column: usize,
+    /// Header indexes and key kinds of all columns, for a composite index.
+    parts: Vec<(usize, KeyKind)>,
     kind: Option<KeyKind>,
     // B-tree: (key, feature offset). Trigram: collected in `grams`.
     pairs: Vec<(Vec<u8>, u64)>,
@@ -89,26 +117,50 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
     let types: Vec<ColumnType> = cols.iter().map(|c| c.type_()).collect();
     let mut plans = Vec::new();
     for spec in specs {
-        let matching: Vec<usize> = (0..cols.len())
-            .filter(|&i| cols.get(i).name() == spec.column)
-            .collect();
-        let [column] = matching[..] else {
-            return fail(format!(
-                "column {:?} must match exactly one header column",
-                spec.column
-            ));
-        };
+        if spec.columns.is_empty() {
+            return fail("an index needs at least one column");
+        }
+        let mut resolved = Vec::new();
+        for name in &spec.columns {
+            let matching: Vec<usize> = (0..cols.len())
+                .filter(|&i| cols.get(i).name() == name)
+                .collect();
+            let [column] = matching[..] else {
+                return fail(format!(
+                    "column {name:?} must match exactly one header column"
+                ));
+            };
+            if resolved.contains(&column) {
+                return fail(format!("column {name:?} is used twice in an index"));
+            }
+            resolved.push(column);
+        }
+        let column = resolved[0];
+        let mut parts = Vec::new();
         let kind = match spec.kind {
             IndexKind::BTree { .. } => {
-                Some(KeyKind::for_column(types[column]).ok_or_else(|| {
-                    Error::IndexSidecar(format!("column {:?} has an unsupported type", spec.column))
-                })?)
+                for (&c, name) in resolved.iter().zip(&spec.columns) {
+                    parts.push((
+                        c,
+                        KeyKind::for_column(types[c]).ok_or_else(|| {
+                            Error::IndexSidecar(format!("column {name:?} has an unsupported type"))
+                        })?,
+                    ));
+                }
+                if resolved.len() > 1 {
+                    Some(KeyKind::Composite)
+                } else {
+                    Some(parts[0].1)
+                }
             }
             IndexKind::Trigram => {
+                if resolved.len() != 1 {
+                    return fail("a trigram index has exactly one column");
+                }
                 if types[column] != ColumnType::String {
                     return fail(format!(
                         "trigram index needs a String column: {:?}",
-                        spec.column
+                        spec.columns[0]
                     ));
                 }
                 None
@@ -117,6 +169,11 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
         plans.push(Plan {
             spec: spec.clone(),
             column,
+            parts: if resolved.len() > 1 {
+                parts
+            } else {
+                Vec::new()
+            },
             kind,
             pairs: Vec::new(),
             grams: BTreeMap::new(),
@@ -134,6 +191,13 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
     data.seek(SeekFrom::Start(12 + hsize as u64 + index_size))?;
     let mut pos = 0u64; // relative to the feature section
     let mut fbuf = Vec::new();
+    let mut in_composite = vec![false; types.len()];
+    for p in plans.iter().filter(|p| !p.parts.is_empty()) {
+        for &(c, _) in &p.parts {
+            in_composite[c] = true;
+        }
+    }
+    let mut raw_values: Vec<Option<Vec<u8>>> = vec![None; types.len()];
     loop {
         if 12 + hsize as u64 + index_size + pos >= data_size {
             break;
@@ -154,11 +218,20 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
         }
         if let Some(props) = feat.properties() {
             let mut seen = vec![false; types.len()];
+            for v in raw_values.iter_mut() {
+                *v = None;
+            }
             scan_properties(&types, props.bytes(), |idx, raw| {
                 if std::mem::replace(&mut seen[idx], true) {
                     return fail("feature repeats a column");
                 }
-                for p in plans.iter_mut().filter(|p| p.column == idx) {
+                if in_composite[idx] {
+                    raw_values[idx] = Some(raw.to_vec());
+                }
+                for p in plans
+                    .iter_mut()
+                    .filter(|p| p.column == idx && p.parts.is_empty())
+                {
                     match p.spec.kind {
                         IndexKind::BTree { .. } => {
                             let k = key_from_raw(p.kind.unwrap_or(KeyKind::Utf8), raw)?;
@@ -176,6 +249,17 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
                 }
                 Ok(())
             })?;
+            // Composite keys: the values of the leading columns the feature has.
+            for p in plans.iter_mut().filter(|p| !p.parts.is_empty()) {
+                let mut key = Vec::new();
+                for &(c, kind) in &p.parts {
+                    let Some(raw) = &raw_values[c] else { break };
+                    composite_component(kind, &key_from_raw(kind, raw)?, &mut key)?;
+                }
+                if !key.is_empty() {
+                    p.pairs.push((key, pos));
+                }
+            }
         }
         pos += 4 + fsize as u64;
     }
@@ -198,7 +282,7 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
                     }
                 }
                 if unique && e.iter().any(|x| x.1.len() > 1) {
-                    return fail(format!("column {:?} has duplicate keys", p.spec.column));
+                    return fail(format!("column {:?} has duplicate keys", p.spec.name()));
                 }
                 e
             }
@@ -214,8 +298,13 @@ pub fn write_sidecar<R: Read + Seek, W: Write>(
     let mut idx_offsets = Vec::new();
     let mut blob_pos = 0u64;
     for (p, (blob, unique)) in plans.iter().zip(&blobs) {
-        let col = fbb.create_string(&p.spec.column);
-        let columns = fbb.create_vector(&[col]);
+        let names: Vec<_> = p
+            .spec
+            .columns
+            .iter()
+            .map(|c| fbb.create_string(c))
+            .collect();
+        let columns = fbb.create_vector(&names);
         let (type_, normalization) = match p.spec.kind {
             IndexKind::BTree { .. } => (IndexType::BTree, Normalization::Exact),
             IndexKind::Trigram => (IndexType::Trigram, Normalization::SimpleCaseFold),

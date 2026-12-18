@@ -172,6 +172,7 @@ impl Check {
         sidecar: &SidecarReader<S>,
         data: &RangeFeatureFetcher<D>,
         conds: &[Condition],
+        query: &Query,
     ) -> Result<Self> {
         let head = data.header_bytes();
         let header = size_prefixed_root_as_header(&head[8..])?;
@@ -186,16 +187,26 @@ impl Check {
             else {
                 return fail(format!("the data file has no column {:?}", c.column));
             };
+            // A column that only a composite index covers has no index of its own: its key kind
+            // comes from the type in the header, which is what the index was built from.
+            let kind_of = || match sidecar.key_kind(c.column) {
+                Err(e) if !query.covers(c) => Err(e),
+                Err(_) => KeyKind::for_column(types[column]).map_or_else(
+                    || fail(format!("column {:?} has an unsupported type", c.column)),
+                    Ok,
+                ),
+                ok => ok,
+            };
             let kind = match &c.op {
                 Op::Eq(v) => {
-                    let kind = sidecar.key_kind(c.column)?;
+                    let kind = kind_of()?;
                     TestKind::Eq {
                         kind,
                         want: key_from_query(kind, *v)?,
                     }
                 }
                 Op::Range { lower, upper } => {
-                    let kind = sidecar.key_kind(c.column)?;
+                    let kind = kind_of()?;
                     TestKind::Range {
                         kind,
                         lo: bound_key(kind, lower)?,
@@ -257,12 +268,15 @@ fn bound_key(kind: KeyKind, b: &Bound<KeyValue>) -> Result<Bound<Vec<u8>>> {
 /// checking cannot be cut either, since some of its candidates are not matches.
 fn evaluate<S: RangeRead>(
     sidecar: &mut SidecarReader<S>,
-    conds: &[Condition],
+    query: &Query,
     limit: usize,
 ) -> Result<Option<Vec<u64>>> {
-    let alone = conds.len() == 1;
+    let alone = query.terms() == 1;
     let mut sets: Vec<Vec<u64>> = Vec::new();
-    for c in conds {
+    for c in &query.composites {
+        sets.push(sidecar.with_limit(if alone { limit } else { usize::MAX }, |s| c.scan(s))?);
+    }
+    for c in &query.rest {
         let set = match &c.op {
             Op::Eq(v) => Some(
                 sidecar.with_limit(if alone { limit } else { usize::MAX }, |s| {
@@ -336,7 +350,7 @@ impl Chunks {
     fn next<S: RangeRead>(
         &mut self,
         sidecar: &mut SidecarReader<S>,
-        conds: &[Condition],
+        query: &Query,
     ) -> Result<Option<Vec<u64>>> {
         loop {
             match &mut self.state {
@@ -364,7 +378,7 @@ impl Chunks {
                     }
                     if *done >= *budget {
                         let after = *last;
-                        let rest: Vec<u64> = evaluate(sidecar, conds, usize::MAX)?
+                        let rest: Vec<u64> = evaluate(sidecar, query, usize::MAX)?
                             .unwrap_or_default()
                             .into_iter()
                             .filter(|o| after.is_none_or(|l| *o > l))
@@ -393,6 +407,131 @@ impl Chunks {
     }
 }
 
+/// Conditions that a composite B-tree answers together: equality on its first `eq.len()` columns
+/// and, if `range` is given, a range on the column after them.
+struct CompositeUse<'a> {
+    /// All the columns of the index.
+    index: Vec<String>,
+    eq: Vec<KeyValue<'a>>,
+    range: Option<(Bound<KeyValue<'a>>, Bound<KeyValue<'a>>)>,
+    /// Indexes into the conditions that it answers.
+    covered: Vec<usize>,
+}
+
+impl CompositeUse<'_> {
+    fn columns(&self) -> Vec<&str> {
+        self.index.iter().map(String::as_str).collect()
+    }
+
+    /// One value for every column: a single key, which has a posting list to start from.
+    fn is_point(&self) -> bool {
+        self.range.is_none() && self.eq.len() == self.index.len()
+    }
+
+    fn scan<S: RangeRead>(&self, sidecar: &mut SidecarReader<S>) -> Result<Vec<u64>> {
+        sidecar.composite_scan(&self.columns(), &self.eq, self.range)
+    }
+}
+
+/// The conditions of a query, split into what one composite index answers and the rest, which
+/// use the indexes of single columns.
+struct Query<'a> {
+    composites: Vec<CompositeUse<'a>>,
+    rest: Vec<Condition<'a>>,
+    /// Columns of the conditions the composite index answers.
+    covered_columns: Vec<&'a str>,
+}
+
+impl<'a> Query<'a> {
+    /// Choose composite indexes greedily: the one that answers the most of the conditions that are
+    /// left, as long as it answers at least two, or one that has no single column index to use
+    /// instead. What no composite index answers uses the indexes of single columns.
+    fn new<S: RangeRead>(sidecar: &SidecarReader<S>, conds: &[Condition<'a>]) -> Self {
+        let mut left: Vec<usize> = (0..conds.len()).collect();
+        let mut composites: Vec<CompositeUse<'a>> = Vec::new();
+        while let Some(best) = Self::best(sidecar, conds, &left) {
+            left.retain(|i| !best.covered.contains(i));
+            composites.push(best);
+        }
+        let rest = left.iter().map(|&i| conds[i].clone()).collect();
+        let covered_columns = composites
+            .iter()
+            .flat_map(|c| c.covered.iter().map(|&i| conds[i].column))
+            .collect();
+        Self {
+            composites,
+            rest,
+            covered_columns,
+        }
+    }
+
+    /// The composite index that answers the most of the conditions `left`, if any is worth using.
+    fn best<S: RangeRead>(
+        sidecar: &SidecarReader<S>,
+        conds: &[Condition<'a>],
+        left: &[usize],
+    ) -> Option<CompositeUse<'a>> {
+        let mut best: Option<CompositeUse<'a>> = None;
+        for index in sidecar.composite_btrees() {
+            // Equality conditions on the first columns, as many as there are.
+            let mut eq = Vec::new();
+            let mut covered = Vec::new();
+            for column in &index {
+                let found = left.iter().find_map(|&i| match &conds[i].op {
+                    Op::Eq(v) if conds[i].column == column => Some((i, *v)),
+                    _ => None,
+                });
+                let Some((i, v)) = found else { break };
+                eq.push(v);
+                covered.push(i);
+            }
+            // A range on the next column, which can be the first.
+            let mut range = None;
+            if let Some(column) = index.get(eq.len()) {
+                let found = left.iter().find_map(|&i| match &conds[i].op {
+                    Op::Range { lower, upper } if conds[i].column == column => {
+                        Some((i, (*lower, *upper)))
+                    }
+                    _ => None,
+                });
+                if let Some((i, r)) = found {
+                    range = Some(r);
+                    covered.push(i);
+                }
+            }
+            if covered.is_empty() {
+                continue;
+            }
+            // One condition is only worth a composite scan if no single column index serves it.
+            if covered.len() == 1 && sidecar.has_btree(conds[covered[0]].column) {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|b| covered.len() > b.covered.len())
+            {
+                best = Some(CompositeUse {
+                    index,
+                    eq,
+                    range,
+                    covered,
+                });
+            }
+        }
+        best
+    }
+
+    /// Number of lookups: each composite index counts as one.
+    fn terms(&self) -> usize {
+        self.rest.len() + self.composites.len()
+    }
+
+    /// True if a composite index answers this condition, so it needs no index of its own.
+    fn covers(&self, c: &Condition) -> bool {
+        self.covered_columns.contains(&c.column)
+    }
+}
+
 /// How the candidates are found.
 enum Plan {
     /// These offsets, ascending: the answer, or a superset of it that is checked on the features.
@@ -404,7 +543,7 @@ enum Plan {
 /// A plan for several conditions with a limit, or `None` if no condition has a list to start from.
 fn plan<S: RangeRead>(
     sidecar: &mut SidecarReader<S>,
-    conds: &[Condition],
+    query: &Query,
     limit: usize,
 ) -> Result<Option<Plan>> {
     let small = SMALL_SET.max(limit as u64);
@@ -413,7 +552,19 @@ fn plan<S: RangeRead>(
     // is too short and a long range are only checked.
     let mut handles: Vec<ListHandle> = Vec::new();
     let mut sets: Vec<Vec<u64>> = Vec::new();
-    for c in conds {
+    for c in &query.composites {
+        if c.is_point() {
+            handles.push(sidecar.composite_eq_list(&c.columns(), &c.eq)?);
+        } else {
+            // Like a range: its offsets are ordered by key, so it counts if all of it is small.
+            let cap = usize::try_from(small).unwrap_or(usize::MAX);
+            let set = sidecar.with_limit(cap, |s| c.scan(s))?;
+            if set.len() as u64 <= small {
+                sets.push(set);
+            }
+        }
+    }
+    for c in &query.rest {
         match &c.op {
             Op::Eq(v) => handles.push(sidecar.eq_list(c.column, *v)?),
             Op::Contains { pattern, .. } => {
@@ -526,7 +677,8 @@ pub fn select<S: RangeRead, D: RangeRead>(
     if limit == 0 {
         return fail("the limit must be at least 1");
     }
-    let check = Check::new(sidecar, data, conditions)?;
+    let query = Query::new(sidecar, conditions);
+    let check = Check::new(sidecar, data, conditions, &query)?;
     let no_index = || {
         fail(
             "the conditions cannot use the index: a substring pattern needs at least 3 characters, \
@@ -535,7 +687,7 @@ pub fn select<S: RangeRead, D: RangeRead>(
     };
 
     if limit == usize::MAX {
-        let Some(offsets) = evaluate(sidecar, conditions, usize::MAX)? else {
+        let Some(offsets) = evaluate(sidecar, &query, usize::MAX)? else {
             return no_index();
         };
         data.get_many(&offsets, |offset, feature| {
@@ -547,8 +699,8 @@ pub fn select<S: RangeRead, D: RangeRead>(
         return Ok(false);
     }
 
-    let planned = if conditions.len() > 1 {
-        plan(sidecar, conditions, limit)?
+    let planned = if query.terms() > 1 {
+        plan(sidecar, &query, limit)?
     } else {
         None
     };
@@ -564,7 +716,7 @@ pub fn select<S: RangeRead, D: RangeRead>(
                 last: None,
             },
         },
-        None => match evaluate(sidecar, conditions, limit)? {
+        None => match evaluate(sidecar, &query, limit)? {
             Some(list) => Chunks::offsets(list, first),
             None => return no_index(),
         },
@@ -573,7 +725,7 @@ pub fn select<S: RangeRead, D: RangeRead>(
     // Read the candidates in file order in growing parts until there are more matches than the
     // limit, so that the first `limit` matches are the same however the requests interleave.
     let mut matches: Vec<Kept> = Vec::new();
-    while let Some(part) = chunks.next(sidecar, conditions)? {
+    while let Some(part) = chunks.next(sidecar, &query)? {
         let mut found: Vec<Kept> = Vec::new();
         data.get_many(&part, |offset, feature| {
             if check.matches(feature)? {
