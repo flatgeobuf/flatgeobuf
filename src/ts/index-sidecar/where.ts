@@ -4,6 +4,7 @@ import {
     caseFold,
     caseFoldCodePoints,
     cmpKeys,
+    type KeyKind,
     type KeyValue,
     keyBound,
     keyFromQuery,
@@ -11,7 +12,7 @@ import {
     withinBounds,
 } from './codec.js';
 import { rawProperties } from './raw-properties.js';
-import type { ListCursor, SidecarReader } from './reader.js';
+import type { ListCursor, RangeBounds, SidecarReader } from './reader.js';
 import { intersect } from './tree.js';
 
 /**
@@ -123,15 +124,24 @@ interface ColumnTest {
  * code the index itself uses, so that the test and the index cannot disagree. A feature without a
  * value for the column fails every test, as it is in no index.
  */
-function columnTest(sidecar: SidecarReader, c: Condition): ColumnTest {
+function columnTest(sidecar: SidecarReader, c: Condition, covered: ReadonlySet<string>): ColumnTest {
+    // A column that only a composite index covers has no index of its own: its key kind comes from
+    // the type in the data file header, which is what the index was built from.
+    const kindOf = (): KeyKind => {
+        if (covered.has(c.column)) {
+            const kind = sidecar.columnKind(c.column);
+            if (kind) return kind;
+        }
+        return sidecar.indexKind(c.column);
+    };
     switch (conditionKind(c)) {
         case 'eq': {
-            const kind = sidecar.indexKind(c.column);
+            const kind = kindOf();
             const want = keyFromQuery(kind, c.eq as KeyValue);
             return { column: c.column, test: (raw) => cmpKeys(kind, keyFromRaw(kind, raw), want) === 0 };
         }
         case 'range': {
-            const kind = sidecar.indexKind(c.column);
+            const kind = kindOf();
             const lo = keyBound(kind, c.gte ?? c.gt, c.gte !== undefined);
             const hi = keyBound(kind, c.lte ?? c.lt, c.lte !== undefined);
             return { column: c.column, test: (raw) => withinBounds(kind, keyFromRaw(kind, raw), lo, hi) };
@@ -147,9 +157,13 @@ function columnTest(sidecar: SidecarReader, c: Condition): ColumnTest {
 }
 
 /** A check of all the conditions on a feature, comparing as the index does. */
-export function featureCheck(sidecar: SidecarReader, conds: Condition[]): FeatureCheck {
+export function featureCheck(
+    sidecar: SidecarReader,
+    conds: Condition[],
+    covered: ReadonlySet<string> = new Set(),
+): FeatureCheck {
     if (conds.length === 0) return () => true;
-    const tests = conds.map((c) => columnTest(sidecar, c));
+    const tests = conds.map((c) => columnTest(sidecar, c, covered));
     const columns = new Set(tests.map((t) => t.column));
     return (feature, header) => {
         const raw = rawProperties(feature, header.columns, columns);
@@ -158,6 +172,93 @@ export function featureCheck(sidecar: SidecarReader, conds: Condition[]): Featur
             return value !== undefined && t.test(value);
         });
     };
+}
+
+/**
+ * Conditions that a composite B-tree answers together: equality on its first `eq.length` columns
+ * and, if `range` is given, a range on the column after them.
+ */
+interface CompositeUse {
+    /** All the columns of the index. */
+    index: string[];
+    eq: KeyValue[];
+    range?: RangeBounds;
+    /** Indexes into the conditions that it answers. */
+    covered: number[];
+}
+
+/**
+ * The conditions of a query, split into what composite indexes answer and the rest, which use the
+ * indexes of single columns.
+ */
+interface Query {
+    composites: CompositeUse[];
+    rest: Condition[];
+    /** Columns of the conditions that composite indexes answer. */
+    coveredColumns: Set<string>;
+}
+
+/** The composite index that answers the most of the conditions `left`, if one is worth using. */
+function bestComposite(sidecar: SidecarReader, conds: Condition[], left: number[]): CompositeUse | undefined {
+    let best: CompositeUse | undefined;
+    for (const index of sidecar.compositeIndexes()) {
+        // Equality conditions on the first columns, as many as there are.
+        const eq: KeyValue[] = [];
+        const covered: number[] = [];
+        for (const column of index) {
+            const i = left.find((k) => conds[k].column === column && conditionKind(conds[k]) === 'eq');
+            if (i === undefined) break;
+            eq.push(conds[i].eq as KeyValue);
+            covered.push(i);
+        }
+        // A range on the next column, which can be the first.
+        let range: RangeBounds | undefined;
+        const next = index[eq.length];
+        if (next !== undefined) {
+            const i = left.find((k) => conds[k].column === next && conditionKind(conds[k]) === 'range');
+            if (i !== undefined) {
+                const c = conds[i];
+                range = { gt: c.gt, gte: c.gte, lt: c.lt, lte: c.lte };
+                covered.push(i);
+            }
+        }
+        if (covered.length === 0) continue;
+        // One condition is only worth a composite scan if no single column index serves it.
+        if (covered.length === 1 && sidecar.hasBtree(conds[covered[0]].column)) continue;
+        if (!best || covered.length > best.covered.length) best = { index, eq, range, covered };
+    }
+    return best;
+}
+
+/**
+ * Choose composite indexes greedily: the one that answers the most of the conditions that are left,
+ * as long as it answers at least two, or one that has no single column index to use instead. What
+ * no composite index answers uses the indexes of single columns.
+ */
+function queryOf(sidecar: SidecarReader, conds: Condition[]): Query {
+    let left = conds.map((_, i) => i);
+    const composites: CompositeUse[] = [];
+    for (let best = bestComposite(sidecar, conds, left); best; best = bestComposite(sidecar, conds, left)) {
+        const used = best.covered;
+        left = left.filter((i) => !used.includes(i));
+        composites.push(best);
+    }
+    const coveredColumns = new Set(composites.flatMap((c) => c.covered.map((i) => conds[i].column)));
+    return { composites, rest: left.map((i) => conds[i]), coveredColumns };
+}
+
+/** Number of lookups: each composite index counts as one. */
+function terms(q: Query): number {
+    return q.rest.length + q.composites.length;
+}
+
+/** One value for every column of the index and no range: a single key, which has a posting list. */
+function isPoint(c: CompositeUse): boolean {
+    return c.range === undefined && c.eq.length === c.index.length;
+}
+
+function scanComposite(sidecar: SidecarReader, c: CompositeUse, limit: number): Promise<number[]> {
+    return sidecar.compositeScan(c.index, c.eq, c.range, limit);
 }
 
 /**
@@ -229,16 +330,19 @@ export async function evaluateWhere(
     limit: number = Number.POSITIVE_INFINITY,
     plan = false,
 ): Promise<EvaluatedWhere> {
-    if (plan && conds.length > 1 && limit !== Number.POSITIVE_INFINITY) {
-        const planned = await planWhere(sidecar, conds, limit);
+    const query = queryOf(sidecar, conds);
+    if (plan && terms(query) > 1 && limit !== Number.POSITIVE_INFINITY) {
+        const planned = await planWhere(sidecar, conds, query, limit);
         if (planned) return planned;
     }
     // The limit can be handed to the index only when one condition decides the result: cutting the
     // sets of several conditions before intersecting them would lose matches. A substring that
     // needs checking cannot be cut either, since some of its candidates are not matches.
-    const alone = conds.length === 1;
-    const sets = await Promise.all(
-        conds.map(async (c) => {
+    const alone = terms(query) === 1;
+    const composite = query.composites.map((c) => scanComposite(sidecar, c, alone ? limit : Number.POSITIVE_INFINITY));
+    const sets = await Promise.all([
+        ...composite,
+        ...query.rest.map(async (c) => {
             switch (conditionKind(c)) {
                 case 'eq':
                     return sidecar.lookup(c.column, c.eq as KeyValue, alone ? limit : Number.POSITIVE_INFINITY);
@@ -256,7 +360,7 @@ export async function evaluateWhere(
                     );
             }
         }),
-    );
+    ]);
     const served = sets.filter((s): s is number[] => s !== undefined);
     let offsets: number[] | undefined;
     if (served.length > 0) {
@@ -268,6 +372,7 @@ export async function evaluateWhere(
     const check = featureCheck(
         sidecar,
         conds.filter((c) => conditionKind(c) === 'contains'),
+        query.coveredColumns,
     );
     return { offsets, served: offsets !== undefined, check };
 }
@@ -276,14 +381,22 @@ export async function evaluateWhere(
 async function planWhere(
     sidecar: SidecarReader,
     conds: Condition[],
+    query: Query,
     limit: number,
 ): Promise<EvaluatedWhere | undefined> {
     const small = Math.max(SMALL_SET, limit);
     // A list or a set for each condition that has one. A range has no list to read from the start,
     // since its offsets are ordered by key; it counts if all of it is small. A pattern that is too
     // short and a long range are only checked.
-    const probes = await Promise.all(
-        conds.map(async (c): Promise<{ cursor?: ListCursor; set?: number[] }> => {
+    const composite = query.composites.map(async (c): Promise<{ cursor?: ListCursor; set?: number[] }> => {
+        if (isPoint(c)) return { cursor: await sidecar.compositeEqCursor(c.index, c.eq) };
+        // Like a range: its offsets are ordered by key, so it counts if all of it is small.
+        const set = await scanComposite(sidecar, c, small);
+        return set.length <= small ? { set } : {};
+    });
+    const probes = await Promise.all([
+        ...composite,
+        ...query.rest.map(async (c): Promise<{ cursor?: ListCursor; set?: number[] }> => {
             switch (conditionKind(c)) {
                 case 'eq':
                     return { cursor: await sidecar.eqCursor(c.column, c.eq as KeyValue) };
@@ -297,14 +410,14 @@ async function planWhere(
                 }
             }
         }),
-    );
+    ]);
     const cursors = probes.flatMap((p) => (p.cursor ? [p.cursor] : [])).sort((a, b) => a.count - b.count);
     const sets = probes.flatMap((p) => (p.set ? [p.set] : []));
     if (cursors.length === 0 && sets.length === 0) return undefined;
 
     // Every condition is checked on the features that are read: that is what makes it right to
     // leave the lists of some of them unread.
-    const check = featureCheck(sidecar, conds);
+    const check = featureCheck(sidecar, conds, query.coveredColumns);
     let base: number[] | undefined;
     if (sets.length > 0) {
         sets.sort((a, b) => a.length - b.length);

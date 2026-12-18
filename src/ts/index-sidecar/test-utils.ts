@@ -19,6 +19,8 @@ import { calcTreeSize } from '../packedrtree.js';
 import {
     cmpBytes,
     cmpKeys,
+    compositeComponent,
+    concatBytes,
     type KeyKind,
     type KeyValue,
     keyFromQuery,
@@ -258,6 +260,8 @@ export interface DatasetColumn {
 export function buildDataset(
     columns: DatasetColumn[],
     rows: Record<string, unknown>[],
+    /** Composite B-trees to build, each a list of column names in order. */
+    composites: string[][] = [],
 ): { data: Uint8Array; sidecar: Uint8Array; columns: ColumnMeta[]; features: ScannedFeature[] } {
     const meta: ColumnMeta[] = columns.map((c) => ({
         name: c.name,
@@ -317,6 +321,37 @@ export function buildDataset(
             c.index === 'trigram' ? cmpBytes(a.key, b.key) : cmpKeys(kind, a.key, b.key),
         );
         indexes.push({ column: c.name, type: c.index, kind, entries, leafEntries: 32, fanout: 8 });
+    }
+    for (const names of composites) {
+        const kinds = names.map(
+            (n) => keyKindForColumn(columns.find((c) => c.name === n)?.type as ColumnType) as KeyKind,
+        );
+        const byKey = new Map<string, { key: Uint8Array; offsets: number[] }>();
+        rows.forEach((row, i) => {
+            // The components of the leading columns the feature has a value for.
+            const parts: Uint8Array[] = [];
+            for (let k = 0; k < names.length; k++) {
+                const v = row[names[k]];
+                if (v === null || v === undefined) break;
+                parts.push(compositeComponent(kinds[k], keyFromQuery(kinds[k], v as KeyValue)));
+            }
+            if (parts.length === 0) return;
+            const key = concatBytes(...parts);
+            const id = Array.from(key).join(',');
+            const e = byKey.get(id) ?? { key, offsets: [] };
+            e.offsets.push(features[i].offset);
+            byKey.set(id, e);
+        });
+        const entries = [...byKey.values()].sort((a, b) => cmpBytes(a.key, b.key));
+        indexes.push({
+            column: names[0],
+            extraColumns: names.slice(1),
+            type: 'btree',
+            kind: { kind: 'composite' },
+            entries,
+            leafEntries: 32,
+            fanout: 8,
+        });
     }
     return { data, sidecar: buildSidecar(indexes), columns: meta, features };
 }

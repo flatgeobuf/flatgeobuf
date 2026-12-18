@@ -16,9 +16,9 @@ const ALL: usize = usize::MAX;
 const BASE: i64 = 1_577_836_800; // 2020-01-01T00:00:00Z
 
 /// A small deterministic generator, so that failures can be reproduced.
-struct Rng(u32);
+pub(super) struct Rng(pub(super) u32);
 impl Rng {
-    fn next(&mut self) -> f64 {
+    pub(super) fn next(&mut self) -> f64 {
         self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         f64::from(self.0) / 4_294_967_296.0
     }
@@ -48,7 +48,7 @@ struct Row {
 }
 
 /// A column value of a generated feature.
-enum V<'a> {
+pub(super) enum V<'a> {
     Byte(i8),
     UByte(u8),
     Bool(bool),
@@ -85,12 +85,12 @@ impl<'a> V<'a> {
 }
 
 /// A data file of points without a spatial index, and the offset of each feature.
-struct Data {
-    bytes: Vec<u8>,
-    offsets: Vec<u64>,
+pub(super) struct Data {
+    pub(super) bytes: Vec<u8>,
+    pub(super) offsets: Vec<u64>,
 }
 
-fn build_data(columns: &[(&str, ColumnType)], rows: &[Vec<Option<V>>]) -> Data {
+pub(super) fn build_data(columns: &[(&str, ColumnType)], rows: &[Vec<Option<V>>]) -> Data {
     let mut w = FgbWriter::create_with_options(
         "t",
         GeometryType::Point,

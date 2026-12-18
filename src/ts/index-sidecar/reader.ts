@@ -8,7 +8,11 @@ import { HttpRangeClient, type RangeClient } from '../http-reader.js';
 import {
     caseFoldCodePoints,
     cmpKeys,
+    compositeBounds,
+    compositeComponent,
+    concatBytes,
     fail,
+    type KeyBound,
     type KeyKind,
     type KeyValue,
     keyBound,
@@ -68,14 +72,20 @@ export type { KeyValue } from './codec.js';
 /** Where an index sidecar is read from: a URL, the bytes themselves or a range client. */
 export type SidecarSource = string | Uint8Array | RangeClient;
 
-/** Which kind of lookup an index serves. */
-export type SidecarIndexType = 'btree' | 'trigram';
+/**
+ * Which kind of lookup an index serves. A `composite` index is a B-tree on several columns, see
+ * section 8.1 of the format. It is not an index of its columns: `hasBtree` is false for them.
+ */
+export type SidecarIndexType = 'btree' | 'trigram' | 'composite';
 
 export interface SidecarIndexInfo {
+    /** The column, or the first column of a composite index. */
     column: string;
     type: SidecarIndexType;
     /** B-tree only: every key has exactly one feature. */
     unique: boolean;
+    /** All columns of a composite index, in order. */
+    columns?: string[];
 }
 
 /** Requests made to the sidecar. A round is a batch of requests issued together. */
@@ -109,6 +119,8 @@ export interface RangeBounds {
 interface Idx extends SidecarIndexInfo {
     pos: number;
     kind: KeyKind;
+    /** Key kind of each column of a composite index. */
+    parts?: KeyKind[];
     offset: number;
     length: number;
     rootOffset: number;
@@ -164,6 +176,7 @@ export class SidecarReader {
         private complete: boolean,
         private blobStart: number,
         private indexes_: Idx[],
+        private columns_: ColumnMeta[],
     ) {}
 
     /**
@@ -221,7 +234,7 @@ export class SidecarReader {
             complete = false;
         }
         const indexes = SidecarReader.parseDirectory(prefix.slice(8, need), dsize, cols ?? []);
-        const reader = new SidecarReader(client, prefix, complete, need, indexes);
+        const reader = new SidecarReader(client, prefix, complete, need, indexes, cols ?? []);
         reader.stats_ = stats;
         return reader;
     }
@@ -235,15 +248,32 @@ export class SidecarReader {
             for (let i = 0; i < n; i++) {
                 const ix = dir.indexes(i);
                 if (!ix) fail('invalid directory');
-                if (ix.columnsLength() !== 1) continue;
-                const column = ix.columns(0);
-                const col = columns.find((c) => c.name === column);
-                if (!col) continue;
+                // The count comes from unverified bytes: a vector cannot hold more entries than the
+                // directory has bytes.
+                if (ix.columnsLength() > dsize) fail('invalid directory');
+                const names: string[] = [];
+                for (let c = 0; c < ix.columnsLength(); c++) names.push(ix.columns(c) as string);
+                if (names.length === 0) continue;
+                const column = names[0];
+                // The type of each column. An index on a column the data file lacks, or that names a
+                // column twice, is skipped.
+                const cols = names.map((n) => columns.find((c) => c.name === n));
+                if (cols.some((c) => !c) || names.some((n, a) => names.indexOf(n) !== a)) continue;
+                const col = cols[0] as ColumnMeta;
                 const t = ix.type();
                 const nm = ix.normalization();
                 let type: SidecarIndexType;
                 let kind: KeyKind | undefined;
-                if (t === IndexType.BTree && nm === Normalization.Exact) {
+                let parts: KeyKind[] | undefined;
+                if (t === IndexType.BTree && nm === Normalization.Exact && names.length > 1) {
+                    type = 'composite';
+                    const kinds = cols.map((c) => keyKindForColumn((c as ColumnMeta).type));
+                    if (kinds.some((k) => !k)) continue;
+                    parts = kinds as KeyKind[];
+                    kind = { kind: 'composite' };
+                } else if (names.length > 1) {
+                    continue;
+                } else if (t === IndexType.BTree && nm === Normalization.Exact) {
                     type = 'btree';
                     kind = keyKindForColumn(col.type);
                 } else if (t === IndexType.Trigram && nm === Normalization.SimpleCaseFold) {
@@ -267,6 +297,8 @@ export class SidecarReader {
                     column,
                     type,
                     unique: ix.unique(),
+                    columns: type === 'composite' ? names : undefined,
+                    parts,
                     kind,
                     offset: toSafe(ix.offset(), 'index offset'),
                     length,
@@ -287,7 +319,9 @@ export class SidecarReader {
 
     /** The indexes of this sidecar that this reader can use. */
     get indexes(): readonly SidecarIndexInfo[] {
-        return this.indexes_.map(({ column, type, unique }) => ({ column, type, unique }));
+        return this.indexes_.map(({ column, type, unique, columns }) =>
+            columns ? { column, type, unique, columns } : { column, type, unique },
+        );
     }
 
     get stats(): Readonly<SidecarStats> {
@@ -316,6 +350,63 @@ export class SidecarReader {
         const idx = this.require(column, 'btree');
         const [entry] = await this.pointEntries(idx, [keyFromQuery(idx.kind, value)]);
         return this.cursor(idx, entry);
+    }
+
+    /** The key of the first `values.length` columns of a composite index, one value for each. */
+    private compositePrefix(idx: Idx, values: readonly KeyValue[]): Uint8Array {
+        const parts = idx.parts as KeyKind[];
+        if (values.length > parts.length) fail('more values than the index has columns');
+        return concatBytes(...values.map((v, k) => compositeComponent(parts[k], keyFromQuery(parts[k], v))));
+    }
+
+    /**
+     * The posting list of the key that holds one value for each column of a composite B-tree, to
+     * be read from its start. Its size is known from the leaf entry, so this reads no list.
+     * @throws if there is no such composite index or a value does not fit its column
+     */
+    async compositeEqCursor(columns: readonly string[], values: readonly KeyValue[]): Promise<ListCursor> {
+        const idx = this.requireComposite(columns);
+        if (values.length !== columns.length) fail('a point lookup needs a value for every column of the index');
+        const [entry] = await this.pointEntries(idx, [this.compositePrefix(idx, values)]);
+        return this.cursor(idx, entry);
+    }
+
+    /**
+     * Feature offsets of the features of a composite B-tree whose first columns equal `eq` and, if
+     * `range` is given, whose next column is within it, ascending. If more than `limit` features
+     * match, the result holds `limit + 1` of them, those with the smallest keys. Pass `Infinity` for
+     * all of them.
+     *
+     * `columns` are all the columns of the index. `eq` holds a value for each of the first
+     * `eq.length` of them, which can be none, and the range is on the column after those. A feature
+     * without a value for a column that the query uses is not in the result.
+     * @throws if there is no such composite index or a value does not fit its column
+     */
+    async compositeScan(
+        columns: readonly string[],
+        eq: readonly KeyValue[],
+        range?: RangeBounds,
+        limit: number = DEFAULT_LIMIT,
+    ): Promise<number[]> {
+        checkLimit(limit);
+        const idx = this.requireComposite(columns);
+        const prefix = this.compositePrefix(idx, eq);
+        let bounds: ReturnType<typeof compositeBounds>;
+        if (!range) bounds = compositeBounds(prefix);
+        else {
+            if (range.gt !== undefined && range.gte !== undefined) fail('both gt and gte given');
+            if (range.lt !== undefined && range.lte !== undefined) fail('both lt and lte given');
+            const kind = (idx.parts as KeyKind[])[eq.length];
+            if (!kind) return fail('a range needs a column after the equality values');
+            const one = (v: KeyValue | undefined, inclusive: boolean) =>
+                v === undefined ? undefined : { key: compositeComponent(kind, keyFromQuery(kind, v)), inclusive };
+            bounds = compositeBounds(prefix, {
+                lower: one(range.gte ?? range.gt, range.gte !== undefined),
+                upper: one(range.lte ?? range.lt, range.lte !== undefined),
+            });
+        }
+        if (!bounds) return [];
+        return this.scanKeys(idx, bounds.lo, bounds.hi, limit);
     }
 
     /**
@@ -348,6 +439,15 @@ export class SidecarReader {
         };
     }
 
+    /**
+     * The key kind of a column of the data file, from its header, or undefined if the column is not
+     * there or cannot be indexed by a B-tree. It does not need an index on the column.
+     */
+    columnKind(column: string): KeyKind | undefined {
+        const col = this.columns_.find((c) => c.name === column);
+        return col ? keyKindForColumn(col.type) : undefined;
+    }
+
     hasBtree(column: string): boolean {
         return this.find(column, 'btree') !== undefined;
     }
@@ -356,14 +456,39 @@ export class SidecarReader {
         return this.find(column, 'trigram') !== undefined;
     }
 
+    /** True if there is a composite B-tree on exactly these columns, in this order. */
+    hasComposite(columns: readonly string[]): boolean {
+        return this.findComposite(columns) !== undefined;
+    }
+
+    /** The columns of each composite B-tree, in the order of the index. */
+    compositeIndexes(): string[][] {
+        return this.indexes_.flatMap((i) => (i.columns ? [[...i.columns]] : []));
+    }
+
     private find(column: string, type: SidecarIndexType): Idx | undefined {
-        return this.indexes_.find((i) => i.column === column && i.type === type);
+        return this.indexes_.find((i) => i.column === column && i.type === type && !i.columns);
+    }
+
+    private findComposite(columns: readonly string[]): Idx | undefined {
+        return this.indexes_.find(
+            (i) => i.columns && i.columns.length === columns.length && i.columns.every((c, k) => c === columns[k]),
+        );
+    }
+
+    private requireComposite(columns: readonly string[]): Idx {
+        const idx = this.findComposite(columns);
+        if (idx) return idx;
+        return fail(`no composite B-tree index on columns ${JSON.stringify(columns)}`);
     }
 
     private require(column: string, type: SidecarIndexType): Idx {
         const idx = this.find(column, type);
         if (idx) return idx;
-        const have = this.indexes_.map((i) => `${i.column} (${i.type})`).join(', ') || 'none';
+        const have =
+            this.indexes_
+                .map((i) => (i.columns ? `${i.columns.join(' + ')} (composite)` : `${i.column} (${i.type})`))
+                .join(', ') || 'none';
         return fail(
             `no ${type === 'btree' ? 'B-tree' : 'trigram'} index on column ${JSON.stringify(column)}; the sidecar has: ${have}`,
         );
@@ -562,12 +687,17 @@ export class SidecarReader {
      */
     async range(column: string, bounds: RangeBounds, limit: number = DEFAULT_LIMIT): Promise<number[]> {
         checkLimit(limit);
-        const want = limit + 1;
         const idx = this.require(column, 'btree');
         if (bounds.gt !== undefined && bounds.gte !== undefined) fail('both gt and gte given');
         if (bounds.lt !== undefined && bounds.lte !== undefined) fail('both lt and lte given');
         const lo = keyBound(idx.kind, bounds.gte ?? bounds.gt, bounds.gte !== undefined);
         const hi = keyBound(idx.kind, bounds.lte ?? bounds.lt, bounds.lte !== undefined);
+        return this.scanKeys(idx, lo, hi, limit);
+    }
+
+    /** Offsets of the entries of an index whose key is within byte bounds, as for {@link range}. */
+    private async scanKeys(idx: Idx, lo: KeyBound, hi: KeyBound, limit: number): Promise<number[]> {
+        const want = limit + 1;
         if (idx.height === 0) return [];
 
         const within = (key: Uint8Array): boolean => withinBounds(idx.kind, key, lo, hi);

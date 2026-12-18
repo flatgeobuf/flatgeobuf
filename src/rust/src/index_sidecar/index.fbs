@@ -6,7 +6,7 @@ enum Normalization : ubyte { Exact = 0, SimpleCaseFold = 1 }
 
 table Index {
   type: IndexType;
-  columns: [string] (required); // Header column names. Version 1: exactly one
+  columns: [string] (required); // Header column names. Trigram: exactly one. BTree: one or more
   normalization: Normalization;
   unique: bool = false;         // BTree only: every key has exactly one feature
   offset: ulong;                // Blob start, relative to the blob section

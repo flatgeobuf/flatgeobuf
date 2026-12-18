@@ -43,7 +43,9 @@ export type KeyKind =
     | { kind: 'float32' }
     | { kind: 'float64' }
     | { kind: 'utf8' }
-    | { kind: 'datetime' };
+    | { kind: 'datetime' }
+    /** Key of an index on several columns, in the encoding of {@link compositeComponent}. */
+    | { kind: 'composite' };
 
 /** Key kind of a B-tree on a column type, undefined for unsupported types (Json, Binary). */
 export function keyKindForColumn(type: ColumnType): KeyKind | undefined {
@@ -93,6 +95,7 @@ export function validKeyLength(k: KeyKind, n: number): boolean {
         case 'datetime':
             return n === 12;
         case 'utf8':
+        case 'composite':
             return true;
     }
 }
@@ -142,6 +145,7 @@ export function cmpKeys(k: KeyKind, a: Uint8Array, b: Uint8Array): number {
         case 'float64':
             return cmpNumber(view(a).getFloat64(0, true), view(b).getFloat64(0, true));
         case 'utf8':
+        case 'composite':
             return cmpBytes(a, b);
         case 'datetime': {
             const c = cmpBigint(leSigned(a.subarray(0, 8)), leSigned(b.subarray(0, 8)));
@@ -269,6 +273,8 @@ export function keyFromRaw(k: KeyKind, raw: Uint8Array): Uint8Array {
             return raw;
         case 'datetime':
             return datetimeKey(new TextDecoder().decode(raw));
+        case 'composite':
+            return fail('a composite key is built from the keys of its columns');
     }
 }
 
@@ -310,6 +316,8 @@ export function keyFromQuery(k: KeyKind, v: KeyValue): Uint8Array {
         case 'utf8':
             if (typeof v !== 'string') return fail('query value does not match the column type');
             return new TextEncoder().encode(v);
+        case 'composite':
+            return fail('a composite key is built from the keys of its columns');
         case 'datetime':
             if (v instanceof Date) {
                 if (Number.isNaN(v.getTime())) return fail('invalid Date');
@@ -323,6 +331,120 @@ export function keyFromQuery(k: KeyKind, v: KeyValue): Uint8Array {
             if (typeof v !== 'string') return fail('query value does not match the column type');
             return datetimeKey(v);
     }
+}
+
+/**
+ * The byte comparable form of the key of one column, as a component of a composite key (spec
+ * section 8.1). `key` is as made by {@link keyFromRaw} or {@link keyFromQuery}. Comparing the
+ * results as bytes orders values the way {@link cmpKeys} orders the keys of `kind`, and a component
+ * is self delimiting, so a prefix of components is a prefix of bytes.
+ */
+export function compositeComponent(kind: KeyKind, key: Uint8Array): Uint8Array {
+    switch (kind.kind) {
+        case 'bool':
+            return new Uint8Array([key[0]]);
+        case 'unsigned':
+            return Uint8Array.from(key).reverse();
+        case 'signed': {
+            const out = Uint8Array.from(key).reverse();
+            out[0] ^= 0x80;
+            return out;
+        }
+        case 'float32': {
+            const bits = view(key).getUint32(0, true);
+            const out = new Uint8Array(4);
+            view(out).setUint32(0, (bits >>> 31 === 1 ? ~bits : bits ^ 0x80000000) >>> 0, false);
+            return out;
+        }
+        case 'float64': {
+            const bits = view(key).getBigUint64(0, true);
+            const out = new Uint8Array(8);
+            view(out).setBigUint64(0, bits >> 63n === 1n ? ~bits & 0xffffffffffffffffn : bits ^ (1n << 63n), false);
+            return out;
+        }
+        case 'utf8': {
+            let zeros = 0;
+            for (const b of key) if (b === 0) zeros++;
+            const out = new Uint8Array(key.length + zeros + 2);
+            let at = 0;
+            for (const b of key) {
+                out[at++] = b;
+                if (b === 0) out[at++] = 0xff;
+            }
+            out[at++] = 0;
+            out[at] = 1;
+            return out;
+        }
+        case 'datetime': {
+            const out = new Uint8Array(12);
+            const dv = view(out);
+            dv.setBigUint64(0, BigInt.asUintN(64, view(key).getBigInt64(0, true)) ^ (1n << 63n), false);
+            dv.setUint32(8, view(key).getUint32(8, true), false);
+            return out;
+        }
+        case 'composite':
+            return fail('a composite key cannot be a component');
+    }
+}
+
+export function concatBytes(...parts: Uint8Array[]): Uint8Array {
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const p of parts) {
+        out.set(p, at);
+        at += p.length;
+    }
+    return out;
+}
+
+/**
+ * The smallest byte string greater than every string that starts with `prefix`, or undefined if
+ * there is none (`prefix` is empty or all `0xFF`).
+ */
+export function prefixSuccessor(prefix: Uint8Array): Uint8Array | undefined {
+    let end = prefix.length - 1;
+    while (end >= 0 && prefix[end] === 0xff) end--;
+    if (end < 0) return undefined;
+    const out = prefix.slice(0, end + 1);
+    out[end]++;
+    return out;
+}
+
+/**
+ * Bounds on the keys of a composite index for the features whose first components equal `prefix`
+ * and, if `range` is given, whose next component is within it. `undefined` if no key can be within
+ * them. A bound that is undefined is open.
+ *
+ * A key stops at the first column without a value, so the key that is exactly `prefix` belongs to a
+ * feature without a value for the next column: it is in a prefix scan, and not in a range.
+ */
+export function compositeBounds(
+    prefix: Uint8Array,
+    range?: { lower: KeyBound; upper: KeyBound },
+): { lo: KeyBound; hi: KeyBound } | undefined {
+    const after = (x: Uint8Array): KeyBound => {
+        const next = prefixSuccessor(x);
+        return next ? { key: next, inclusive: false } : undefined;
+    };
+    if (!range) return { lo: { key: prefix, inclusive: true }, hi: after(prefix) };
+    const { lower, upper } = range;
+    let lo: KeyBound;
+    if (!lower) {
+        // The smallest key that is longer than the prefix.
+        lo = { key: concatBytes(prefix, new Uint8Array([0])), inclusive: true };
+    } else if (lower.inclusive) {
+        lo = { key: concatBytes(prefix, lower.key), inclusive: true };
+    } else {
+        // Skip the keys that continue after the excluded value, too.
+        const next = prefixSuccessor(concatBytes(prefix, lower.key));
+        if (!next) return undefined;
+        lo = { key: next, inclusive: true };
+    }
+    let hi: KeyBound;
+    if (!upper) hi = after(prefix);
+    else if (upper.inclusive) hi = after(concatBytes(prefix, upper.key));
+    else hi = { key: concatBytes(prefix, upper.key), inclusive: false };
+    return { lo, hi };
 }
 
 /** Simple case folding of one code point (Unicode 17.0.0, status C and S). */

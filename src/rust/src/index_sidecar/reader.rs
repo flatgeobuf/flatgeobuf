@@ -1,6 +1,7 @@
 use super::MAGIC;
 use super::codec::{
-    KeyKind, KeyValue, case_fold, cmp_keys, fail, key_from_query, trigrams, within_bounds,
+    KeyKind, KeyValue, case_fold, cmp_keys, composite_bounds, composite_component, fail,
+    key_from_query, trigrams, within_bounds,
 };
 use super::index_generated::{IndexType, Normalization, size_prefixed_root_as_directory};
 use super::tree::{
@@ -55,8 +56,11 @@ struct Idx {
     pos: usize,
     upper_length: u64,
     type_: IndexType,
-    column: String,
+    /// One column, or several for a composite B-tree.
+    columns: Vec<String>,
     kind: KeyKind,
+    /// Key kind of each column of a composite index, empty for the others.
+    parts: Vec<KeyKind>,
     offset: u64,
     length: u64,
     root_offset: u64,
@@ -194,19 +198,40 @@ impl<R: RangeRead> SidecarReader<R> {
         let mut indexes = Vec::new();
         for i in dir.indexes().iter() {
             let (cols, t, n) = (i.columns(), i.type_(), i.normalization());
-            if cols.len() != 1 {
+            let columns: Vec<String> = cols.iter().map(str::to_string).collect();
+            if columns.is_empty() || (t == IndexType::Trigram && columns.len() != 1) {
                 continue;
             }
-            let column = cols.get(0).to_string();
-            let Some(ct) = types.iter().find(|(n, _)| *n == column).map(|x| x.1) else {
+            // The type of each column; an index on a column the data file lacks is skipped.
+            let found: Vec<Option<ColumnType>> = columns
+                .iter()
+                .map(|c| types.iter().find(|(n, _)| n == c).map(|x| x.1))
+                .collect();
+            if found.iter().any(Option::is_none)
+                || columns
+                    .iter()
+                    .enumerate()
+                    .any(|(a, c)| columns[..a].contains(c))
+            {
                 continue;
-            };
+            }
+            let cts: Vec<ColumnType> = found.into_iter().flatten().collect();
+            let mut parts = Vec::new();
             let kind = match (t, n) {
-                (IndexType::BTree, Normalization::Exact) => match KeyKind::for_column(ct) {
-                    Some(k) => k,
-                    None => continue,
-                },
-                (IndexType::Trigram, Normalization::SimpleCaseFold) if ct == ColumnType::String => {
+                (IndexType::BTree, Normalization::Exact) => {
+                    let kinds: Option<Vec<KeyKind>> =
+                        cts.iter().map(|c| KeyKind::for_column(*c)).collect();
+                    let Some(kinds) = kinds else { continue };
+                    if kinds.len() == 1 {
+                        kinds[0]
+                    } else {
+                        parts = kinds;
+                        KeyKind::Composite
+                    }
+                }
+                (IndexType::Trigram, Normalization::SimpleCaseFold)
+                    if cts[0] == ColumnType::String =>
+                {
                     KeyKind::Utf8
                 }
                 _ => continue,
@@ -223,8 +248,9 @@ impl<R: RangeRead> SidecarReader<R> {
                 pos: indexes.len(),
                 upper_length: i.upper_length(),
                 type_: t,
-                column,
+                columns,
                 kind,
+                parts,
                 offset: i.offset(),
                 length: i.length(),
                 root_offset: i.root_offset(),
@@ -278,12 +304,101 @@ impl<R: RangeRead> SidecarReader<R> {
         self.find(column, IndexType::Trigram).is_some()
     }
 
+    /// True if there is a composite B-tree on exactly these columns, in this order.
+    pub fn has_composite_btree(&self, columns: &[&str]) -> bool {
+        self.find_composite(columns).is_some()
+    }
+
+    /// The columns of each composite B-tree, in the order of the index.
+    pub fn composite_btrees(&self) -> Vec<Vec<String>> {
+        self.indexes
+            .iter()
+            .filter(|i| i.type_ == IndexType::BTree && i.columns.len() > 1)
+            .map(|i| i.columns.clone())
+            .collect()
+    }
+
     /// The key kind of the B-tree index on a column.
     pub(crate) fn key_kind(&self, column: &str) -> Result<KeyKind> {
         match self.find(column, IndexType::BTree) {
             Some(idx) => Ok(idx.kind),
             None => fail(format!("no B-tree index on {column:?}")),
         }
+    }
+
+    /// The key of the leading components of a composite index, one value for each.
+    fn composite_prefix(idx: &Idx, eq: &[KeyValue]) -> Result<Vec<u8>> {
+        if eq.len() > idx.parts.len() {
+            return fail("more values than the index has columns");
+        }
+        let mut key = Vec::new();
+        for (v, kind) in eq.iter().zip(&idx.parts) {
+            composite_component(*kind, &key_from_query(*kind, *v)?, &mut key)?;
+        }
+        Ok(key)
+    }
+
+    /// The posting list of the key that holds one value for each column of a composite B-tree,
+    /// without reading it.
+    pub(crate) fn composite_eq_list(
+        &mut self,
+        columns: &[&str],
+        values: &[KeyValue],
+    ) -> Result<ListHandle> {
+        let Some(idx) = self.find_composite(columns) else {
+            return fail(format!("no composite B-tree index on {columns:?}"));
+        };
+        if values.len() != idx.parts.len() {
+            return fail("a point lookup needs a value for every column of the index");
+        }
+        let key = Self::composite_prefix(&idx, values)?;
+        let entry = self.point_entries(&idx, &[key])?.remove(0);
+        Ok(ListHandle::new(idx, entry))
+    }
+
+    /// Feature offsets of the features of a composite B-tree whose first columns equal `eq`, and,
+    /// if `range` is given, whose next column is within it, ascending: at most `limit + 1` of
+    /// them, those of the smallest keys, see [`set_limit`](Self::set_limit).
+    ///
+    /// `columns` are all the columns of the index. `eq` holds a value for each of the first
+    /// `eq.len()` of them, which can be none; the range is on the column after those. A feature
+    /// without a value for a column that the query uses is not in the result.
+    pub fn composite_scan(
+        &mut self,
+        columns: &[&str],
+        eq: &[KeyValue],
+        range: Option<(Bound<KeyValue>, Bound<KeyValue>)>,
+    ) -> Result<Vec<u64>> {
+        let Some(idx) = self.find_composite(columns) else {
+            return fail(format!("no composite B-tree index on {columns:?}"));
+        };
+        let prefix = Self::composite_prefix(&idx, eq)?;
+        let bounds = match range {
+            None => composite_bounds(&prefix, None),
+            Some((lower, upper)) => {
+                let Some(&kind) = idx.parts.get(eq.len()) else {
+                    return fail("a range needs a column after the equality values");
+                };
+                let conv = |b: Bound<KeyValue>| -> Result<Bound<Vec<u8>>> {
+                    let one = |v: KeyValue| -> Result<Vec<u8>> {
+                        let mut out = Vec::new();
+                        composite_component(kind, &key_from_query(kind, v)?, &mut out)?;
+                        Ok(out)
+                    };
+                    Ok(match b {
+                        Bound::Included(v) => Bound::Included(one(v)?),
+                        Bound::Excluded(v) => Bound::Excluded(one(v)?),
+                        Bound::Unbounded => Bound::Unbounded,
+                    })
+                };
+                let (lo, hi) = (conv(lower)?, conv(upper)?);
+                composite_bounds(&prefix, Some((&lo, &hi)))
+            }
+        };
+        let Some((lo, hi)) = bounds else {
+            return Ok(Vec::new());
+        };
+        self.scan_keys(&idx, lo, hi)
     }
 
     /// Run `f` with another limit, then restore the limit that was set.
@@ -363,10 +478,26 @@ impl<R: RangeRead> SidecarReader<R> {
         Ok(out)
     }
 
+    /// The index of a type on exactly this one column.
     fn find(&self, column: &str, t: IndexType) -> Option<Idx> {
         self.indexes
             .iter()
-            .find(|i| i.column == column && i.type_ == t)
+            .find(|i| i.type_ == t && i.columns.len() == 1 && i.columns[0] == column)
+            .cloned()
+    }
+
+    /// The composite B-tree on exactly these columns, in this order.
+    fn find_composite(&self, columns: &[&str]) -> Option<Idx> {
+        self.indexes
+            .iter()
+            .find(|i| {
+                i.type_ == IndexType::BTree
+                    && i.columns.len() > 1
+                    && i.columns
+                        .iter()
+                        .map(String::as_str)
+                        .eq(columns.iter().copied())
+            })
             .cloned()
     }
 
@@ -570,6 +701,13 @@ impl<R: RangeRead> SidecarReader<R> {
             })
         };
         let (lo, hi) = (conv(lower)?, conv(upper)?);
+        self.scan_keys(&idx, lo, hi)
+    }
+
+    /// Offsets of the entries of an index whose key is within byte bounds, as for
+    /// [`range`](Self::range).
+    fn scan_keys(&mut self, idx: &Idx, lo: Bound<Vec<u8>>, hi: Bound<Vec<u8>>) -> Result<Vec<u64>> {
+        let idx = idx.clone();
         let want = self.want();
         let mut entries = Vec::new();
         let mut found = 0u64;

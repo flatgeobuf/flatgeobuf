@@ -5,8 +5,9 @@ that ignores the sidecar remains conforming.
 
 ## 1. Scope
 
-Version 1 defines single column B-tree and trigram indexes. Composite and
-partial indexes are not included.
+Version 1 defines B-tree indexes on one column or on several columns (composite
+indexes, section 8.1), and trigram indexes on one column. Partial indexes are
+not included.
 
 ## 2. Naming
 
@@ -33,7 +34,7 @@ enum Normalization : ubyte { Exact = 0, SimpleCaseFold = 1 }
 
 table Index {
   type: IndexType;
-  columns: [string] (required); // Header column names. Version 1: exactly one
+  columns: [string] (required); // Header column names. Trigram: exactly one. BTree: one or more, see 8.1
   normalization: Normalization;
   unique: bool = false;         // BTree only: every key has exactly one feature
   offset: ulong;                // Blob start, relative to the blob section
@@ -67,6 +68,7 @@ the wrong ones. Readers that evaluate the actual predicate on each fetched featu
 ## 5. Columns
 
 - A column name MUST match exactly one column in `Header.columns`.
+- The columns of one index MUST be different from each other.
 - Files where a feature overrides the schema (`Feature.columns`) cannot be
   indexed.
 - A feature without a value for the column is not indexed.
@@ -201,6 +203,42 @@ cannot parse, or with more than nanosecond precision.
 
 B-tree indexes use `normalization = Exact`.
 
+### 8.1 Composite B-tree keys
+
+A B-tree with two or more entries in `columns` is a composite index: one tree whose
+keys combine the values of its columns, in the order of `columns`. A tree with one
+column is not a composite index and uses the keys above, unchanged.
+
+The key of a feature is the concatenation of one component for each of the leading
+columns that the feature has a value for. The key ends at the first column without a
+value, and later values are not part of it. A feature without a value for the first
+column is not indexed. Keys are ordered as unsigned bytes. Because a component is
+self delimiting, a feature that has the same values in the first `k` columns as another
+has a key that starts with the same bytes, and the key of a feature that ends there
+is a prefix of the other.
+
+| Column type | Component | Order |
+|-------------|-----------|-------|
+| Bool        | 1 byte, 0 or 1 | numeric |
+| Byte, Short, Int, Long | 1, 2, 4, 8 bytes, big endian, two's complement with the top bit inverted | signed |
+| UByte, UShort, UInt, ULong | 1, 2, 4, 8 bytes, big endian | unsigned |
+| Float, Double | 4, 8 bytes: the IEEE 754 bits after the normalization of the table above (`-0.0` and NaN), as a big endian unsigned integer, with the top bit inverted if the sign bit is 0 and all bits inverted if it is 1 | numeric, NaN last |
+| String      | UTF-8 with each `00` byte replaced by `00 FF`, followed by `00 01` | unsigned bytewise |
+| DateTime    | i64 seconds, big endian with the top bit inverted, then u32 nanoseconds, big endian (12 bytes) | by instant |
+| Json, Binary | not supported | |
+
+A reader that finds the features whose first `k` columns equal given values reads the
+keys that start with the `k` components of those values: a range from the key of the
+components to the next byte string that does not start with them. If it also has a range
+on the next column, it reads the keys that start with the `k` components and continue with
+a component in the range. A key that ends after the `k` components has no value for that
+column and is not in the range. With `unique`, every key occurs once, including a key that
+ends early.
+
+A feature appears in an index of columns `A, B` for `A` alone as well as for `A` and `B`,
+so one index answers queries on the leading columns. It cannot answer a query that gives
+`B` without `A`.
+
 ## 9. Trigram index
 
 - `String` columns only. `normalization = SimpleCaseFold`.
@@ -239,7 +277,9 @@ offsets and can be intersected or united by the reader.
 ## 11. Compatibility
 
 - A reader MUST skip an `Index` with an unknown `type` or `normalization`, or
-  with a number of columns it does not support.
+  with a number of columns it does not support. A reader that supports only one
+  column therefore skips composite indexes, and a writer that wants the queries on
+  such a reader to be served can add single column indexes beside them.
 - Several indexes MAY cover the same column if `type` or `normalization` differ.
 - A change that alters which features or keys an index contains MUST use a new
   `type` or `normalization` value. A new field alone is not sufficient, because

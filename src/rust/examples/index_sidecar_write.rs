@@ -4,7 +4,9 @@
 //!         data.fgb data.fgb.fgx btree:STATE unique:FIPS trigram:NAME
 //!
 //! Each index is `btree:COLUMN`, `unique:COLUMN` (a B-tree where every key occurs once) or
-//! `trigram:COLUMN` (substring search on a String column).
+//! `trigram:COLUMN` (substring search on a String column). A B-tree on several columns is
+//! written with a comma list, `btree:A,B` or `unique:A,B`, and serves queries on A, on A and B,
+//! and on A with a range on B.
 
 use flatgeobuf::index_sidecar::{IndexSpec, write_sidecar};
 use std::fs::File;
@@ -20,8 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for a in &args[2..] {
         let (kind, column) = a.split_once(':').ok_or("index must be KIND:COLUMN")?;
         specs.push(match kind {
-            "btree" => IndexSpec::btree(column),
-            "unique" => IndexSpec::unique_btree(column),
+            "btree" => IndexSpec::composite_btree(&column.split(',').collect::<Vec<_>>()),
+            "unique" => IndexSpec::unique_composite_btree(&column.split(',').collect::<Vec<_>>()),
             "trigram" => IndexSpec::trigram(column),
             _ => return Err(format!("unknown index kind {kind:?}").into()),
         });
