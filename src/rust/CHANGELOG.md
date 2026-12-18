@@ -1,5 +1,11 @@
 # Changelog
 
+## [7.2.1] - 2026-12-18
+
+- [rust] Update dependencies. Dev dependencies: `rand` 0.10.5, `tokio` 1.54.2, `yocalhost` 0.6. The
+  minimum versions of the regular dependencies are unchanged, and `flatbuffers` stays at 25.12.19.
+  No change to the code or the API.
+
 ## [7.2.0] - 2026-12-18
 
 - [rust] Experimental, `index-sidecar` feature: composite (multi column) B-tree indexes, see

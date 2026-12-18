@@ -1,6 +1,6 @@
 [package]
 name = "flatgeobuf"
-version = "7.2.0"
+version = "7.2.1"
 authors = ["Pirmin Kalberer <pka@sourcepole.ch>"]
 edition = "2024"
 description = "FlatGeobuf for Rust"
@@ -40,14 +40,14 @@ reqwest = { version = "0.13.5", optional = true, default-features = false }
 [dev-dependencies]
 geozero = { version = "0.15.1", default-features = true }
 seek_bufread = "1.2.2"
-rand = "0.10.4"
+rand = "0.10.5"
 hex = "0.4.3"
 criterion = { version = "0.8.2", features = ["async_tokio"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
 # One test needs SSL support; just use the default system bindings for that.
 reqwest = { version = "0.13.5", default-features = true }
 geo-types = "0.7.21"
-yocalhost = "0.5.0"
+yocalhost = "0.6.0"
 
 [[example]]
 name = "index_sidecar_write"
