@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [7.2.0] - 2026-12-18
 
 - [rust] Experimental, `index-sidecar` feature: composite (multi column) B-tree indexes, see
   section 8.1 of `doc/index-sidecar.md`. `IndexSpec::composite_btree(&["A", "B"])` and

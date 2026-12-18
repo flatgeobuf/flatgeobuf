@@ -1,6 +1,6 @@
 [package]
 name = "flatgeobuf"
-version = "7.1.1"
+version = "7.2.0"
 authors = ["Pirmin Kalberer <pka@sourcepole.ch>"]
 edition = "2024"
 description = "FlatGeobuf for Rust"
