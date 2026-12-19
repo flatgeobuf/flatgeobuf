@@ -18,6 +18,18 @@ To compile the typescript into a javascript bundle
 
 See the `scripts` section in [package.json](../../package.json) for other actions.
 
+## Writing a spatial index
+
+Pass `spatialIndex: true` to the GeoJSON, generic, or OpenLayers serializer to enable bounding-box reads on the output.
+
+```ts
+const bytes = geojson.serialize(collection, { spatialIndex: true, crsCode: 4326 });
+const features = geojson.deserialize(bytes, { rect: { minX: 2, minY: 48, maxX: 3, maxY: 49 } });
+```
+
+An indexed file stores features in Hilbert order. Every indexed feature needs a finite XY extent.
+By default the writer preserves input order and omits the index.
+
 ## Seekable Zstandard
 
 The GeoJSON API can read an externally produced, standard seekable-Zstandard

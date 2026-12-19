@@ -1,54 +1,32 @@
-import type {
-    FeatureCollection as GeoJsonFeatureCollection,
-    GeometryCollection,
-    LineString,
-    MultiLineString,
-    MultiPoint,
-    MultiPolygon,
-    Point,
-    Polygon,
-} from 'geojson';
+import type { FeatureCollection as GeoJsonFeatureCollection } from 'geojson';
 import type { ColumnMeta } from '../column-meta.js';
 
-import { magicbytes } from '../constants.js';
 import type { DeserializeOptions } from '../generic/deserialize.js';
-import { buildFeature, type IFeature, type IProperties } from '../generic/feature.js';
+import type { IFeature, IProperties } from '../generic/feature.js';
 import {
-    buildHeader,
     deserialize as genericDeserialize,
     deserializeFiltered as genericDeserializeFiltered,
     deserializeStream as genericDeserializeStream,
     mapColumn,
+    type SerializeOptions,
+    serializeFeatures,
 } from '../generic/featurecollection.js';
 import { inferGeometryType } from '../generic/header.js';
 import type { HeaderMeta } from '../header-meta.js';
 import { fromFeature } from './feature.js';
 import { parseGC, parseGeometry } from './geometry.js';
 
-export function serialize(featurecollection: GeoJsonFeatureCollection, crsCode = 0): Uint8Array {
-    const headerMeta = introspectHeaderMeta(featurecollection);
-    const header = buildHeader(headerMeta, crsCode);
-    const features: Uint8Array[] = featurecollection.features.map((f) =>
-        buildFeature(
-            f.geometry.type === 'GeometryCollection'
-                ? parseGC(f.geometry as GeometryCollection)
-                : parseGeometry(
-                      f.geometry as Point | MultiPoint | LineString | MultiLineString | Polygon | MultiPolygon,
-                  ),
-            f.properties as IProperties,
-            headerMeta,
-        ),
-    );
-    const featuresLength = features.map((f) => f.length).reduce((a, b) => a + b);
-    const uint8 = new Uint8Array(magicbytes.length + header.length + featuresLength);
-    uint8.set(header, magicbytes.length);
-    let offset = magicbytes.length + header.length;
-    for (const feature of features) {
-        uint8.set(feature, offset);
-        offset += feature.length;
-    }
-    uint8.set(magicbytes);
-    return uint8;
+export function serialize(
+    featurecollection: GeoJsonFeatureCollection,
+    options?: number | SerializeOptions,
+): Uint8Array {
+    const header = introspectHeaderMeta(featurecollection);
+    const settings = typeof options === 'number' ? { crsCode: options } : options;
+    return serializeFeatures(featurecollection.features, header, settings, (f) => {
+        if (!f.geometry) throw new Error('Cannot serialize a feature without geometry');
+        const geometry = f.geometry.type === 'GeometryCollection' ? parseGC(f.geometry) : parseGeometry(f.geometry);
+        return [geometry, f.properties as IProperties];
+    });
 }
 
 export async function* deserialize(input: Uint8Array, options?: DeserializeOptions): AsyncGenerator<IFeature> {
@@ -65,7 +43,7 @@ export function deserializeFiltered(input: string, options?: DeserializeOptions)
 
 function introspectHeaderMeta(featurecollection: GeoJsonFeatureCollection): HeaderMeta {
     const feature = featurecollection.features[0];
-    const properties = feature.properties;
+    const properties = feature?.properties;
 
     let columns: ColumnMeta[] | null = null;
     if (properties) columns = Object.keys(properties).map((k) => mapColumn(properties, k));
