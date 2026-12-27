@@ -248,16 +248,47 @@ function valueToType(value: IProperties[string]): ColumnType {
     if (typeof value === 'boolean') return ColumnType.Bool;
     if (typeof value === 'number') return ColumnType.Double;
     if (typeof value === 'string') return ColumnType.String;
-    if (value === null) return ColumnType.String;
     if (value instanceof Uint8Array) return ColumnType.Binary;
     if (typeof value === 'object') return ColumnType.Json;
     throw new Error(`Unknown type (value '${value}')`);
 }
 
-export function mapColumn(properties: IProperties, k: string): ColumnMeta {
+/**
+ * Maps the properties of all features to columns. Any feature can lack a property or have null as its value,
+ * so a single feature is not enough to know the columns and their types.
+ */
+export function mapColumns(featureProperties: (IProperties | null | undefined)[]): ColumnMeta[] | null {
+    let types: Map<string, ColumnType | undefined> | undefined;
+    for (const properties of featureProperties) {
+        if (!properties) continue;
+        types ??= new Map();
+        for (const k of Object.keys(properties)) {
+            const value = properties[k];
+            const type = types.get(k);
+            if (value === null || value === undefined) {
+                if (type === undefined) types.set(k, undefined);
+                continue;
+            }
+            const valueType = valueToType(value);
+            if (type === undefined) types.set(k, valueType);
+            else if (type !== valueType) types.set(k, mixedType(k, type, valueType));
+        }
+    }
+    if (!types) return null;
+    return Array.from(types, ([k, type]) => mapColumn(k, type ?? ColumnType.String));
+}
+
+// Values of different types are kept as they are in a JSON column, which is not possible for binary values
+function mixedType(k: string, a: ColumnType, b: ColumnType): ColumnType {
+    if (a === ColumnType.Binary || b === ColumnType.Binary)
+        throw new Error(`Property '${k}' has both binary and other values`);
+    return ColumnType.Json;
+}
+
+function mapColumn(name: string, type: ColumnType): ColumnMeta {
     return {
-        name: k,
-        type: valueToType(properties[k]),
+        name,
+        type,
         title: null,
         description: null,
         width: -1,
@@ -270,14 +301,12 @@ export function mapColumn(properties: IProperties, k: string): ColumnMeta {
 }
 
 function introspectHeaderMeta(features: IFeature[]): HeaderMeta {
-    const sampleFeature = features[0];
-    const properties = sampleFeature.getProperties ? sampleFeature.getProperties() : {};
-
-    let columns: ColumnMeta[] | null = null;
-    if (properties)
-        columns = Object.keys(properties)
-            .filter((key) => key !== 'geometry')
-            .map((k) => mapColumn(properties, k));
+    const columns = mapColumns(
+        features.map((f) => {
+            const { geometry: _, ...properties } = f.getProperties?.() ?? {};
+            return properties;
+        }),
+    );
 
     const geometryType = inferGeometryType(features);
     const headerMeta: HeaderMeta = {

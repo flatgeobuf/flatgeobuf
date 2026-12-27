@@ -8,7 +8,6 @@ import type {
     Point,
     Polygon,
 } from 'geojson';
-import type { ColumnMeta } from '../column-meta.js';
 
 import { magicbytes } from '../constants.js';
 import type { DeserializeOptions } from '../generic/deserialize.js';
@@ -18,7 +17,7 @@ import {
     deserialize as genericDeserialize,
     deserializeFiltered as genericDeserializeFiltered,
     deserializeStream as genericDeserializeStream,
-    mapColumn,
+    mapColumns,
 } from '../generic/featurecollection.js';
 import { inferGeometryType } from '../generic/header.js';
 import type { HeaderMeta } from '../header-meta.js';
@@ -64,12 +63,7 @@ export function deserializeFiltered(input: string, options?: DeserializeOptions)
 }
 
 function introspectHeaderMeta(featurecollection: GeoJsonFeatureCollection): HeaderMeta {
-    const feature = featurecollection.features[0];
-    const properties = feature.properties;
-
-    let columns: ColumnMeta[] | null = null;
-    if (properties) columns = Object.keys(properties).map((k) => mapColumn(properties, k));
-
+    const columns = mapColumns(featurecollection.features.map((f) => f.properties));
     const geometryType = inferGeometryType(featurecollection.features);
     const headerMeta: HeaderMeta = {
         geometryType,

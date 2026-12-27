@@ -449,6 +449,14 @@ describe('ol module', () => {
         });
     });
 
+    it('Properties that differ between features', async () => {
+        const features = ['POINT(1 1)', 'POINT(2 2)'].map((wkt) => makeFeatureCollection(wkt)[0]);
+        features[0].setProperties({ a: 1 });
+        features[1].setProperties({ b: 'x' });
+        const actual = (await takeAsync<FeatureLike>(deserialize(serialize(features)))) as Feature[];
+        expect(actual.map((f) => JSON.parse(geojson.writeFeature(f)).properties)).toEqual([{ a: 1 }, { b: 'x' }]);
+    });
+
     describe('Geometry roundtrips with RenderFeatures', () => {
         const deserializerOptions: OlDeserializeOptions = {
             renderFeature: true,

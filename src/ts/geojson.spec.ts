@@ -456,6 +456,41 @@ describe('geojson module', () => {
         });
     });
 
+    describe('Attributes that differ between features', () => {
+        async function roundtrip(...properties: (Record<string, unknown> | null)[]) {
+            const collection = makeFeatureCollectionFromArray(properties.map(() => 'POINT(1 1)'));
+            collection.features.forEach((f, i) => {
+                f.properties = properties[i];
+            });
+            const actual = await takeAsync<IGeoJsonFeature>(deserialize(serialize(collection)));
+            return actual.map((f) => f.properties);
+        }
+
+        it('keeps properties which the first feature does not have', async () => {
+            expect(await roundtrip({ a: 1 }, { a: 2, b: 'x' })).toEqual([{ a: 1 }, { a: 2, b: 'x' }]);
+            expect(await roundtrip({}, { a: 1 })).toEqual([{}, { a: 1 }]);
+            expect(await roundtrip(null, { a: 1 })).toEqual([{}, { a: 1 }]);
+        });
+
+        it('does not add values for missing properties', async () => {
+            const all = { number: 1, string: 'x', boolean: true, json: [1], binary: new Uint8Array([1]) };
+            expect(await roundtrip(all, {}, null, { number: undefined })).toEqual([all, {}, {}, {}]);
+            const inherited: Record<string, unknown>[] = [{ a: 1 }, { constructor: 'x' }];
+            expect(await roundtrip(...inherited)).toEqual(inherited);
+        });
+
+        it('uses the type of the values which are not null', async () => {
+            expect(await roundtrip({ a: null }, { a: 1.5 })).toEqual([{}, { a: 1.5 }]);
+            expect(await roundtrip({ a: null }, { a: { b: 1 } })).toEqual([{}, { a: { b: 1 } }]);
+        });
+
+        it('keeps values of different types', async () => {
+            const properties = [{ a: 1 }, { a: '1' }, { a: false }, { a: [1] }, {}];
+            expect(await roundtrip(...properties)).toEqual(properties);
+            await expect(roundtrip({ a: 1 }, { a: new Uint8Array([1]) })).rejects.toThrow("Property 'a' has both");
+        });
+    });
+
     describe('Prepared buffers tests', () => {
         it('Should parse countries fgb produced from GDAL byte array', async () => {
             const buffer = readFileSync('./test/data/countries.fgb');
