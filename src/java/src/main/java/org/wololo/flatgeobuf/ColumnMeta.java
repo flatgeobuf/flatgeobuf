@@ -27,6 +27,8 @@ public class ColumnMeta {
             return Integer.class;
         case ColumnType.Long:
             return Long.class;
+        case ColumnType.Float:
+            return Float.class;
         case ColumnType.Double:
             return Double.class;
         case ColumnType.DateTime:

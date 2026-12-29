@@ -4,6 +4,7 @@ import com.google.flatbuffers.FlatBufferBuilder;
 import org.junit.Before;
 import org.junit.Test;
 import org.locationtech.jts.geom.Envelope;
+import org.wololo.flatgeobuf.generated.ColumnType;
 import org.wololo.flatgeobuf.generated.GeometryType;
 
 import java.io.*;
@@ -45,5 +46,22 @@ public class HeaderMetaTest {
         assertEquals(headerMeta.geometryType, result.geometryType);
         assertEquals(headerMeta.hasZ, result.hasZ);
         tmpFile.deleteOnExit();
+    }
+
+    @Test
+    public void testFloatColumn() throws IOException {
+        ColumnMeta column = new ColumnMeta();
+        column.name = "height";
+        column.type = ColumnType.Float;
+        headerMeta.columns.add(column);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(Constants.MAGIC_BYTES);
+        HeaderMeta.write(headerMeta, out, new FlatBufferBuilder());
+        HeaderMeta result = HeaderMeta.read(new ByteArrayInputStream(out.toByteArray()));
+
+        assertEquals(1, result.columns.size());
+        assertEquals(ColumnType.Float, result.columns.get(0).type);
+        assertEquals(Float.class, result.columns.get(0).getBinding());
     }
 }
