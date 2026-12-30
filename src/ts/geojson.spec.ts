@@ -362,6 +362,26 @@ describe('geojson module', () => {
         });
     });
 
+    describe('Null geometry roundtrips', () => {
+        const place = (id: number, geometry: Point | null) => ({
+            type: 'Feature' as const,
+            id,
+            geometry,
+            properties: { name: `place ${id}` },
+        });
+        const point: Point = { type: 'Point', coordinates: [1.2, -2.1] };
+
+        it.each([
+            ['first', [place(0, null), place(1, point)]],
+            ['last', [place(0, point), place(1, null)]],
+            ['only', [place(0, null)]],
+        ])('%s', async (_, features) => {
+            const s = serialize({ type: 'FeatureCollection', features });
+            expect(await takeAsync<IGeoJsonFeature>(deserialize(s))).toEqual(features);
+            expect(await takeAsync<IGeoJsonFeature>(deserialize(arrayToStream(s)))).toEqual(features);
+        });
+    });
+
     describe('Attribute roundtrips', () => {
         it('Number', async () => {
             const expected = makeFeatureCollection('POINT(1 1)', {

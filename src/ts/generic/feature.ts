@@ -47,7 +47,7 @@ export function fromFeature(
 }
 
 export function buildFeature(
-    geometry: IParsedGeometry,
+    geometry: IParsedGeometry | null,
     properties: IProperties | null | undefined,
     header: HeaderMeta,
 ): Uint8Array {
@@ -158,9 +158,11 @@ export function buildFeature(
     let propertiesOffset = 0;
     if (offset > 0) propertiesOffset = Feature.createPropertiesVector(builder, bytes.slice(0, offset));
 
-    const geometryOffset = buildGeometry(builder, geometry);
+    const geometryOffset = geometry ? buildGeometry(builder, geometry) : 0;
+    // Coordinates align a feature to 8 bytes. Without them, the features that follow would be misaligned.
+    if (!geometry) builder.prep(8, 0);
     Feature.startFeature(builder);
-    Feature.addGeometry(builder, geometryOffset);
+    if (geometryOffset) Feature.addGeometry(builder, geometryOffset);
     if (propertiesOffset) Feature.addProperties(builder, propertiesOffset);
     const featureOffset = Feature.endFeature(builder);
     builder.finishSizePrefixed(featureOffset);
