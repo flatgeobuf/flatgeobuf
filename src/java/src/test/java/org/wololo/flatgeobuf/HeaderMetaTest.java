@@ -8,6 +8,7 @@ import org.wololo.flatgeobuf.generated.ColumnType;
 import org.wololo.flatgeobuf.generated.GeometryType;
 
 import java.io.*;
+import java.math.BigInteger;
 import java.util.ArrayList;
 
 import static org.junit.Assert.*;
@@ -49,19 +50,41 @@ public class HeaderMetaTest {
     }
 
     @Test
-    public void testFloatColumn() throws IOException {
-        ColumnMeta column = new ColumnMeta();
-        column.name = "height";
-        column.type = ColumnType.Float;
-        headerMeta.columns.add(column);
+    public void testColumnBindings() throws IOException {
+        Class<?>[] bindings = new Class<?>[ColumnType.names.length];
+        bindings[ColumnType.Byte] = Byte.class;
+        bindings[ColumnType.UByte] = Integer.class;
+        bindings[ColumnType.Bool] = Boolean.class;
+        bindings[ColumnType.Short] = Short.class;
+        bindings[ColumnType.UShort] = Integer.class;
+        bindings[ColumnType.Int] = Integer.class;
+        bindings[ColumnType.UInt] = Long.class;
+        bindings[ColumnType.Long] = Long.class;
+        bindings[ColumnType.ULong] = BigInteger.class;
+        bindings[ColumnType.Float] = Float.class;
+        bindings[ColumnType.Double] = Double.class;
+        bindings[ColumnType.String] = String.class;
+        bindings[ColumnType.Json] = String.class;
+        bindings[ColumnType.DateTime] = String.class;
+        bindings[ColumnType.Binary] = byte[].class;
+
+        for (int type = 0; type < bindings.length; type++) {
+            ColumnMeta column = new ColumnMeta();
+            column.name = ColumnType.name(type);
+            column.type = (byte) type;
+            headerMeta.columns.add(column);
+        }
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(Constants.MAGIC_BYTES);
         HeaderMeta.write(headerMeta, out, new FlatBufferBuilder());
         HeaderMeta result = HeaderMeta.read(new ByteArrayInputStream(out.toByteArray()));
 
-        assertEquals(1, result.columns.size());
-        assertEquals(ColumnType.Float, result.columns.get(0).type);
-        assertEquals(Float.class, result.columns.get(0).getBinding());
+        assertEquals(bindings.length, result.columns.size());
+        for (int type = 0; type < bindings.length; type++) {
+            ColumnMeta column = result.columns.get(type);
+            assertEquals(column.name, type, column.type);
+            assertEquals(column.name, bindings[type], column.getBinding());
+        }
     }
 }
