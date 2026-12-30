@@ -1,5 +1,6 @@
 import type {
     FeatureCollection as GeoJsonFeatureCollection,
+    Geometry as GeoJsonGeometry,
     GeometryCollection,
     LineString,
     MultiLineString,
@@ -20,24 +21,20 @@ import {
     deserializeStream as genericDeserializeStream,
     mapColumn,
 } from '../generic/featurecollection.js';
+import type { IParsedGeometry } from '../generic/geometry.js';
 import { inferGeometryType } from '../generic/header.js';
 import type { HeaderMeta } from '../header-meta.js';
 import { fromFeature } from './feature.js';
 import { parseGC, parseGeometry } from './geometry.js';
 
-export function serialize(featurecollection: GeoJsonFeatureCollection, crsCode = 0): Uint8Array {
+export function serialize(
+    featurecollection: GeoJsonFeatureCollection<GeoJsonGeometry | null>,
+    crsCode = 0,
+): Uint8Array {
     const headerMeta = introspectHeaderMeta(featurecollection);
     const header = buildHeader(headerMeta, crsCode);
     const features: Uint8Array[] = featurecollection.features.map((f) =>
-        buildFeature(
-            f.geometry.type === 'GeometryCollection'
-                ? parseGC(f.geometry as GeometryCollection)
-                : parseGeometry(
-                      f.geometry as Point | MultiPoint | LineString | MultiLineString | Polygon | MultiPolygon,
-                  ),
-            f.properties as IProperties,
-            headerMeta,
-        ),
+        buildFeature(f.geometry && parseFeatureGeometry(f.geometry), f.properties as IProperties, headerMeta),
     );
     const featuresLength = features.map((f) => f.length).reduce((a, b) => a + b);
     const uint8 = new Uint8Array(magicbytes.length + header.length + featuresLength);
@@ -49,6 +46,12 @@ export function serialize(featurecollection: GeoJsonFeatureCollection, crsCode =
     }
     uint8.set(magicbytes);
     return uint8;
+}
+
+function parseFeatureGeometry(geometry: GeoJsonGeometry): IParsedGeometry {
+    return geometry.type === 'GeometryCollection'
+        ? parseGC(geometry as GeometryCollection)
+        : parseGeometry(geometry as Point | MultiPoint | LineString | MultiLineString | Polygon | MultiPolygon);
 }
 
 export async function* deserialize(input: Uint8Array, options?: DeserializeOptions): AsyncGenerator<IFeature> {
@@ -63,7 +66,7 @@ export function deserializeFiltered(input: string, options?: DeserializeOptions)
     return genericDeserializeFiltered(input, { ...options, fromFeature });
 }
 
-function introspectHeaderMeta(featurecollection: GeoJsonFeatureCollection): HeaderMeta {
+function introspectHeaderMeta(featurecollection: GeoJsonFeatureCollection<GeoJsonGeometry | null>): HeaderMeta {
     const feature = featurecollection.features[0];
     const properties = feature.properties;
 

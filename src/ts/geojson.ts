@@ -1,4 +1,4 @@
-import type { FeatureCollection as GeoJsonFeatureCollection } from 'geojson';
+import type { FeatureCollection as GeoJsonFeatureCollection, Geometry as GeoJsonGeometry } from 'geojson';
 import type { DeserializeOptions } from './generic/deserialize.js';
 import { deserialize as genericDeserialize } from './generic.js';
 import { fromFeature, type IGeoJsonFeature } from './geojson/feature.js';
@@ -9,7 +9,7 @@ import { serialize as fcSerialize } from './geojson/featurecollection.js';
  * Serialize GeoJSON to FlatGeobuf
  * @param geojson GeoJSON object to serialize
  */
-export function serialize(geojson: GeoJsonFeatureCollection, crsCode = 0): Uint8Array {
+export function serialize(geojson: GeoJsonFeatureCollection<GeoJsonGeometry | null>, crsCode = 0): Uint8Array {
     const bytes = fcSerialize(geojson, crsCode);
     return bytes;
 }
