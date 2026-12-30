@@ -523,6 +523,26 @@ describe('geojson module', () => {
             }
         });
 
+        it('Should parse a byte array in which features are not 8 byte aligned', async () => {
+            // GeoTools (GeoServer) does not know the feature count when it writes the header, which is then
+            // only 4 byte aligned. Get the same by moving everything after the header by 4 bytes.
+            const bytes = new Uint8Array(readFileSync('./test/data/countries.fgb'));
+            const view = new DataView(bytes.buffer, bytes.byteOffset);
+            const headerLength = view.getUint32(8, true);
+            const headerEnd = 12 + headerLength;
+            const shifted = new Uint8Array(bytes.length + 4);
+            shifted.set(bytes.subarray(0, headerEnd));
+            shifted.set(bytes.subarray(headerEnd), headerEnd + 4);
+            new DataView(shifted.buffer).setUint32(8, headerLength + 4, true);
+
+            const expected = await takeAsync<IGeoJsonFeature>(deserialize(bytes));
+            expect(expected.length).to.eq(179);
+            expect(await takeAsync<IGeoJsonFeature>(deserialize(shifted))).toEqual(expected);
+            // slice() of a Buffer returns a view instead of a copy
+            expect(await takeAsync<IGeoJsonFeature>(deserialize(Buffer.from(shifted)))).toEqual(expected);
+            expect(await takeAsync<IGeoJsonFeature>(deserialize(arrayToStream(shifted)))).toEqual(expected);
+        });
+
         it('Should parse countries fgb without geometries', async () => {
             const buffer = readFileSync('./test/data/countries_nogeo.fgb');
             const bytes = new Uint8Array(buffer);

@@ -77,8 +77,15 @@ export async function* deserialize(input: Uint8Array, ctx: DeserializeContext): 
     let id = 0;
     while (offset < bb.capacity()) {
         const featureLength = bb.readUint32(offset);
-        bb.setPosition(offset);
-        const feature = Feature.getSizePrefixedRootAsFeature(bb);
+        let featureBuffer = bb;
+        if ((bytes.byteOffset + offset) % 8 === 0) {
+            bb.setPosition(offset);
+        } else {
+            // Not every writer pads the header to 8 bytes. Coordinates can only be read from an aligned copy then.
+            const featureBytes = bytes.subarray(offset, offset + SIZE_PREFIX_LEN + featureLength);
+            featureBuffer = new flatbuffers.ByteBuffer(new Uint8Array(featureBytes));
+        }
+        const feature = Feature.getSizePrefixedRootAsFeature(featureBuffer);
         yield fromFeature(id++, feature, headerMeta);
         offset += SIZE_PREFIX_LEN + featureLength;
     }
