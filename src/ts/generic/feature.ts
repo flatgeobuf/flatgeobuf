@@ -48,7 +48,7 @@ export function fromFeature(
 
 export function buildFeature(
     geometry: IParsedGeometry | null,
-    properties: IProperties,
+    properties: IProperties | null | undefined,
     header: HeaderMeta,
 ): Uint8Array {
     const columns = header.columns;
@@ -71,8 +71,9 @@ export function buildFeature(
     if (columns) {
         for (let i = 0; i < columns.length; i++) {
             const column = columns[i];
-            const value = properties[column.name];
-            if (value === null) continue;
+            // A missing property can have the name of an inherited one, like constructor
+            const value = properties && Object.hasOwn(properties, column.name) ? properties[column.name] : undefined;
+            if (value === null || value === undefined) continue;
             prep(2);
             view.setUint16(offset, i, true);
             offset += 2;
